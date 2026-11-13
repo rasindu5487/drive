@@ -30,6 +30,7 @@ type PoolSnapshot = { workerGeneration?: number; onlineWorkers?: number; activeT
 type Pagination = { pageIndex: number; pageSize: number; pageCount: number; total: number }
 type PoolAttempt = { generation: number; status: string; workerCount: number; runningWorkers: number; onlineWorkers: number; totalJobs: number; queuedJobs: number; runningJobs: number; remainingJobs?: number; completedJobs: number; failedJobs: number; canceledJobs: number; createdAt?: string; updatedAt?: string }
 type PoolWorkerRun = { id: string; agentId: string; status: string; online: boolean; abortRequested?: boolean; externalRunId?: string; instanceId?: string; jobId?: string; currentStatus?: string; lastHeartbeatAt?: string; completedJobs?: number; failedJobs?: number; finishedJobs?: number; completedFiles?: number; failedFiles?: number; completedBytes?: number; createdAt?: string; updatedAt?: string }
+type BackendWorkerRun = { id: string; agentId: string; status: string; phase: string; workerInstanceId: string; externalRunId?: string; repository?: string; summary?: string; error?: string; createdAt?: string; updatedAt?: string }
 
 function isRecord(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null }
 function num(value: unknown) { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0 }
@@ -55,8 +56,10 @@ function statusBadge(status?: string) {
   if (["completed", "complete", "copied", "verified"].includes(value)) return <Badge>Completed</Badge>
   if (value === "processing") return <Badge variant="secondary">Processing</Badge>
   if (value === "dispatching") return <Badge variant="secondary">Dispatching</Badge>
+  if (value === "retrying") return <Badge className="bg-amber-600">Retrying</Badge>
   if (["running", "copying", "transferring"].includes(value)) return <Badge>Running</Badge>
   if (["scanning", "verifying"].includes(value)) return <Badge variant="secondary">{value === "scanning" ? "Scanning" : "Verifying"}</Badge>
+  if (value === "awaiting_verification") return <Badge className="bg-purple-600">Awaiting verification</Badge>
   if (["pending", "queued", "claimed"].includes(value)) return <Badge variant="outline">Queued</Badge>
   if (value === "failed") return <Badge variant="destructive">Failed</Badge>
   if (["canceled", "aborted"].includes(value)) return <Badge variant="outline">Canceled</Badge>
@@ -82,12 +85,16 @@ export default function MigrationWorkerPoolDetailsPage() {
   const [snapshot, setSnapshot] = React.useState<PoolSnapshot>({})
   const [attempts, setAttempts] = React.useState<PoolAttempt[]>([])
   const [workerRuns, setWorkerRuns] = React.useState<PoolWorkerRun[]>([])
+  const [backendWorkerRuns, setBackendWorkerRuns] = React.useState<BackendWorkerRun[]>([])
+  const [backendDispatch, setBackendDispatch] = React.useState<Record<string, unknown> | null>(null)
+  const [migrationStatus, setMigrationStatus] = React.useState("")
   const [selectedGeneration, setSelectedGeneration] = React.useState(0)
   const selectedGenerationRef = React.useRef(0)
   selectedGenerationRef.current = selectedGeneration
   const [selectedJob, setSelectedJob] = React.useState<RepairJob | null>(null)
   const [selectedJobId, setSelectedJobId] = React.useState<string | null>(null)
   const [loading, setLoading] = React.useState(true)
+  const [loadError, setLoadError] = React.useState("")
   const [refreshing, setRefreshing] = React.useState(false)
   const [mutating, setMutating] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
@@ -105,6 +112,7 @@ export default function MigrationWorkerPoolDetailsPage() {
       const [poolResponse, detailResponse] = await Promise.all([poolRequest, detailRequest])
       const data = await poolResponse.json().catch(() => ({}))
       if (!poolResponse.ok) throw new Error(data.error || "Unable to load migration worker pool")
+      setLoadError("")
       if (selectedGenerationRef.current > 0 && Number(data.selectedGeneration) !== selectedGenerationRef.current) return
       setJobs(Array.isArray(data.jobs) ? data.jobs : [])
       setLiveFiles(Array.isArray(data.liveFiles) ? data.liveFiles.filter(isRecord) : [])
@@ -120,6 +128,9 @@ export default function MigrationWorkerPoolDetailsPage() {
       })
       setAttempts(Array.isArray(data.attempts) ? data.attempts : [])
       setWorkerRuns(Array.isArray(data.workerRuns) ? data.workerRuns : [])
+      setBackendWorkerRuns(Array.isArray(data.backendWorkerRuns) ? data.backendWorkerRuns : [])
+      setBackendDispatch(isRecord(data.backendDispatch) ? data.backendDispatch : null)
+      setMigrationStatus(String(data.migrationStatus || ""))
       if (selectedGeneration === 0 && Number(data.selectedGeneration) > 0) setSelectedGeneration(Number(data.selectedGeneration))
       if (isRecord(data.jobPagination)) setPagination(data.jobPagination as Pagination)
       if (detailResponse) {
@@ -129,6 +140,7 @@ export default function MigrationWorkerPoolDetailsPage() {
       }
     } catch (error) {
       setLiveFiles([])
+      setLoadError(error instanceof Error ? error.message : "Unable to load migration worker pool")
       if (!options?.background) toast.error(error instanceof Error ? error.message : "Unable to load migration worker pool")
     } finally {
       inFlight.current = false
@@ -145,11 +157,11 @@ export default function MigrationWorkerPoolDetailsPage() {
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", tick) }
   }, [])
   React.useEffect(() => {
-    const refresh = () => { if (document.visibilityState === "visible") void load({ background: true }) }
+    const refresh = () => { if (document.visibilityState === "visible" && !["completed", "failed", "verification_failed", "canceled", "aborted"].includes(migrationStatus.toLowerCase())) void load({ background: true }) }
     const timer = window.setInterval(refresh, 30_000)
     document.addEventListener("visibilitychange", refresh)
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh) }
-  }, [load])
+  }, [load, migrationStatus])
   React.useEffect(() => { setLiveFiles([]) }, [migrationId, selectedGeneration])
 
   const openJob = React.useCallback(async (id: string) => {
@@ -214,7 +226,7 @@ export default function MigrationWorkerPoolDetailsPage() {
     { accessorKey: "targetBucket", header: "Target", meta: { width: "min-w-[200px]", align: "center" }, cell: ({ row }) => <span className="break-all text-[13px] font-medium">{row.original.targetBucket}</span> },
     { accessorKey: "status", header: "Status", meta: { width: "min-w-[120px]", align: "center" }, cell: ({ row }) => <div className="flex min-h-10 items-center justify-center">{statusBadge(poolBucketTransferStatus(row.original))}</div> },
     { id: "total", header: "Total", meta: { width: "min-w-[110px]", align: "center" }, cell: ({ row }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.totalObjects))}</span> },
-    { id: "queue", header: "Queue", meta: { width: "min-w-[110px]", align: "center" }, cell: ({ row }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.queuedObjects))}</span> },
+    ...(snapshot.buckets?.some((bucket) => num(bucket.queuedObjects) > 0) ? [{ id: "queue", header: "Queue", meta: { width: "min-w-[110px]", align: "center" }, cell: ({ row }: { row: { original: BucketStat } }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.queuedObjects))}</span> }] : []),
     { id: "inProgress", header: "In progress", meta: { width: "min-w-[110px]", align: "center" }, cell: ({ row }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.runningObjects))}</span> },
     { id: "transferred", header: "Transferred", meta: { width: "min-w-[130px]", align: "center" }, cell: ({ row }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.transferredObjects))}</span> },
     ...(snapshot.buckets?.some((bucket) => num(bucket.skippedObjects) > 0) ? [{ id: "skipped", header: "Skipped", meta: { width: "min-w-[120px]", align: "center" }, cell: ({ row }: { row: { original: BucketStat } }) => <span className="text-[13px] font-medium tabular-nums">{formatNumber(num(row.original.skippedObjects))}</span> }] : []),
@@ -353,12 +365,30 @@ export default function MigrationWorkerPoolDetailsPage() {
   const workerRuntimeSeconds = num(snapshot.workerRuntimeSeconds)
   const inProgressFiles = num(snapshot.inProgressFiles ?? snapshot.activeTransfers)
 
+  if (loadError && !snapshot.updatedAt && totalJobs === 0) return <DashboardPage className="dashboard-motion-stage">
+    <Card className="mx-auto mt-8 w-full max-w-2xl gap-0 py-0">
+      <CardHeader className="px-5 py-4">
+        <CardTitle className="text-base">Worker pool data unavailable</CardTitle>
+        <CardDescription>The dashboard could not read this migration’s queue database, so it is hiding empty fallback counts.</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-4 px-5 pb-5 pt-0">
+        <p className="break-words text-sm text-destructive">{loadError}</p>
+        <div className="flex gap-2">
+          <Button asChild variant="outline" size="sm"><Link href={`/dashboard/migrations/${encodeURIComponent(migrationId)}`}><ArrowLeft data-icon="inline-start" />Back to migration</Link></Button>
+          <Button variant="outline" size="sm" onClick={() => void load({ manual: true })} disabled={refreshing}><RefreshCw data-icon="inline-start" className={refreshing ? "animate-spin" : undefined} />Retry</Button>
+        </div>
+      </CardContent>
+    </Card>
+  </DashboardPage>
+
   return <DashboardPage className="dashboard-motion-stage">
     <div className="flex flex-col gap-4">
       <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-sm text-muted-foreground">{formatLastSyncedAt(snapshot.updatedAt)}</p>
         <div className="flex w-full gap-2 sm:w-auto"><Button asChild variant="outline" size="sm" className="flex-1 rounded-xl sm:flex-none"><Link href={`/dashboard/migrations/${encodeURIComponent(migrationId)}`}><ArrowLeft data-icon="inline-start" />Back</Link></Button><Button variant="outline" size="sm" className="flex-1 rounded-xl sm:flex-none" onClick={() => void load({ manual: true })} disabled={refreshing}><RefreshCw data-icon="inline-start" className={refreshing ? "animate-spin" : undefined} />Refresh</Button></div>
       </div>
+      <div className="min-w-0">
+        <p className="mb-1 text-xs text-muted-foreground">Pool generations · {attempts.length} generation{attempts.length === 1 ? "" : "s"}; the jobs table below is paginated across the full queue.</p>
       <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border bg-muted/30 p-1">
           {[...attempts].sort((a, b) => b.generation - a.generation).map((attempt) => {
             const selected = attempt.generation === selectedGeneration
@@ -371,11 +401,13 @@ export default function MigrationWorkerPoolDetailsPage() {
               setSelectedJob(null)
             }}>
               <span className="font-medium">{attempt.generation === 1 ? "Initial pool" : `Retry ${attempt.generation - 1}`}</span>
+              <span className="text-muted-foreground">{formatNumber(num(attempt.workerCount))} workers</span>
               <span className="text-muted-foreground">{formatNumber(num(attempt.completedJobs))}/{formatNumber(num(attempt.totalJobs))}</span>
               <span className="sr-only">{attempt.status}</span>
             </Button>
           })}
           {attempts.length === 0 ? <span className="px-3 py-1.5 text-xs text-muted-foreground">No worker pools have been dispatched yet.</span> : null}
+      </div>
       </div>
       <Card className="gap-0 py-0">
         <CardHeader className="flex flex-row items-center justify-between gap-4 px-5 py-3 pb-2">
@@ -411,6 +443,22 @@ export default function MigrationWorkerPoolDetailsPage() {
           resetKey={selectedGeneration}
           emptyState="No workers were dispatched for this attempt."
         />
+        <Card className="gap-0 py-0">
+          <CardHeader className="px-5 py-3 pb-2">
+            <CardTitle className="text-sm">Backend Worker runs</CardTitle>
+            <CardDescription className="mt-1">GitHub hosted workers scan buckets and prepare verification tasks. These are separate from file transfer workers.</CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-3 px-5 pb-4 pt-0">
+            {backendWorkerRuns.length ? backendWorkerRuns.map((run) => (
+              <div key={run.id} className="grid gap-2 rounded-xl border p-3 text-xs sm:grid-cols-[minmax(0,1fr)_auto_auto] sm:items-center">
+                <div className="min-w-0"><p className="truncate font-medium">{run.repository || "GitHub Actions"} · {run.workerInstanceId ? run.workerInstanceId.slice(0, 8) : "worker"}</p><p className="mt-1 truncate text-muted-foreground">{run.summary || run.error || `Run ${run.externalRunId || run.id}`}</p>{run.error ? <p className="mt-1 break-words text-destructive">{run.error}</p> : null}</div>
+                <div className="flex items-center gap-2">{statusBadge(run.status)}<Badge variant="outline">{run.phase}</Badge></div>
+                <WorkerTableDate value={run.updatedAt || run.createdAt} />
+              </div>
+            )) : <p className="text-xs text-muted-foreground">No Backend Worker runs have been recorded for this generation.</p>}
+            {backendDispatch ? <p className="text-xs text-muted-foreground">Orchestrator dispatch: {String(backendDispatch.reason || "recorded")} · {formatNumber(num(backendDispatch.pendingTasks))} pending scan/verification tasks · {formatNumber(num(backendDispatch.eligibleAgents))} eligible agents · {formatNumber(num(backendDispatch.dispatched))} dispatched</p> : null}
+          </CardContent>
+        </Card>
         <DashboardLogsCard
           key={selectedGeneration}
           title="Worker Logs"
@@ -418,7 +466,7 @@ export default function MigrationWorkerPoolDetailsPage() {
           storageKey="drive:workerPoolLogsCols:v1"
           emptyState="No worker logs captured yet."
         />
-        <DashboardDataTable data={jobPage} columns={jobColumns} pageSize={pagination.pageSize} minWidth="1020px" withCard={false} serverPagination={{ pageIndex: pagination.pageIndex, pageCount: pagination.pageCount, onPageChange: (page) => { setPagination((current) => ({ ...current, pageIndex: page })); void load({ page }) } }} emptyState="No file jobs were materialized for this attempt." />
+        {migrationStatus.toLowerCase() !== "completed" ? <DashboardDataTable data={jobPage} columns={jobColumns} pageSize={pagination.pageSize} minWidth="1020px" withCard={false} serverPagination={{ pageIndex: pagination.pageIndex, pageCount: pagination.pageCount, onPageChange: (page) => { setPagination((current) => ({ ...current, pageIndex: page })); void load({ page }) } }} emptyState="No file jobs were materialized for this attempt." /> : null}
         {selectedJobId ? <Card className="gap-0 overflow-hidden py-0"><CardHeader className="border-b px-5 py-4"><div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><CardTitle className="text-base">Job details</CardTitle>{selectedJob ? statusBadge(selectedJob.status) : <Badge variant="outline">Loading</Badge>}</div><CardDescription className="mt-1 truncate font-mono">{selectedJobId}</CardDescription></div>{selectedJob ? <div className="flex flex-wrap gap-2">{selectedActive ? <Button variant="destructive" size="sm" onClick={() => void mutateSelected("POST")} disabled={mutating}><XCircle data-icon="inline-start" />Abort</Button> : null}<Button variant="outline" size="sm" onClick={() => setDeleteOpen(true)} disabled={mutating || Boolean(selectedActive)}><Trash2 data-icon="inline-start" />Delete</Button></div> : null}</div></CardHeader><CardContent className="p-5">{selectedJob ? <div className="flex flex-col gap-5"><div className="grid gap-px overflow-hidden rounded-xl border bg-border sm:grid-cols-2 xl:grid-cols-4">{[["Transferred", num(selectedTotals?.transferred)], ["Skipped", num(selectedTotals?.skipped)], ["Failed", num(selectedTotals?.failed)], ["Worker", selectedJob.claimedByAgentId || "—"]].map(([label, value]) => <div key={String(label)} className="bg-background p-4"><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 truncate font-medium tabular-nums">{typeof value === "number" ? formatNumber(value) : value}</p></div>)}</div>{selectedJob.summary || selectedJob.error ? <div className="rounded-xl border bg-muted/25 p-4"><p className="text-sm font-medium">{selectedJob.summary || "Worker job update"}</p>{selectedJob.error ? <p className="mt-2 text-sm text-destructive">{selectedJob.error}</p> : null}</div> : null}<div className="grid gap-3 text-sm sm:grid-cols-2 xl:grid-cols-4"><div><p className="text-xs text-muted-foreground">Mode</p><p className="mt-1 font-medium">{selectedJob.mode}</p></div><div><p className="text-xs text-muted-foreground">Created</p><p className="mt-1 font-medium">{formatDate(selectedJob.createdAt)}</p></div><div><p className="text-xs text-muted-foreground">Updated</p><p className="mt-1 font-medium">{formatDate(selectedJob.updatedAt)}</p></div><div><p className="text-xs text-muted-foreground">Migration</p><p className="mt-1 truncate font-mono text-xs">{selectedJob.migrationId}</p></div></div></div> : <Skeleton className="h-40 w-full" />}</CardContent></Card> : null}
         {selectedJob && selectedFailureSamples.length > 0 ? <Card className="gap-0 py-0"><CardHeader className="border-b px-5 py-4"><CardTitle className="text-base">File failure details</CardTitle><CardDescription>Worker recorded these copy errors for this job.</CardDescription></CardHeader><CardContent className="max-h-96 space-y-2 overflow-auto p-5">{selectedFailureSamples.map((sample, index) => <div key={`${String(sample.key || "file")}:${index}`} className="rounded-lg border border-destructive/20 bg-muted/30 p-3"><p className="break-all font-mono text-xs">{String(sample.key || "Unknown file")}</p><p className="mt-1 break-words text-xs text-destructive">{String(sample.error || "No error message was recorded")}</p></div>)}</CardContent></Card> : null}
     </div>

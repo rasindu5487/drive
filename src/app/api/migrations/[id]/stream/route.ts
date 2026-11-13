@@ -2,7 +2,7 @@ import { NextResponse } from "next/server"
 import { getMigrationDetailBootstrap } from "@/lib/migrations-store"
 import { requireAdmin } from "@/lib/server-auth"
 import { getMigrationWorkerSettings } from "@/lib/migration-worker-settings-store"
-import { readMigrationQueueLiveProjection } from "@/lib/migration-queue-database"
+import { overlayMigrationQueueItems, readMigrationQueueLiveProjection, resolveMigrationQueueLifecycleStatus } from "@/lib/migration-queue-database"
 
 export const runtime = "nodejs"
 
@@ -55,7 +55,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
   const { id } = await context.params
   const bootstrap = await getCachedStreamSnapshot(id)
-  const queueSettings = bootstrap?.migration?.options?.executionMode === "migration_workers"
+  const queueSettings = bootstrap?.migration?.options?.executionMode === "migration_workers" && ["running", "verifying"].includes(String(bootstrap.migration.status).toLowerCase())
     ? await getMigrationWorkerSettings()
     : null
   const directQueue = queueSettings?.queueDatabaseUrl ? { url: queueSettings.queueDatabaseUrl, ssl: queueSettings.queueDatabaseSsl } : null
@@ -110,16 +110,18 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
               break
             }
             let { migration, items, workerRuns } = currentBootstrap
-            if (directQueue) {
+            if (directQueue && ["running", "verifying"].includes(String(migration.status).toLowerCase())) {
               try {
                 const live = await readMigrationQueueLiveProjection(directQueue.url, directQueue.ssl, id, Math.max(0, Number(migration.options.workerGeneration || 0)))
                 if (live) {
-                  items = items.map((item) => {
-                    const current = live.items.find((entry) => entry.id === item.id)
-                    return current ? { ...item, slurperStatus: current.slurperStatus, progress: { ...item.progress, live: current.progress.live }, updatedAt: current.progress.live.updatedAt || item.updatedAt } : item
-                  })
+                  items = overlayMigrationQueueItems(items, live)
                   workerRuns = live.workerRuns
-                  migration = { ...migration, status: live.migrationStatus, options: { ...migration.options, workerPoolLiveStats: live.stats } }
+                  const failedObjects = items.reduce((sum, item) => {
+                    const progress = item.progress && typeof item.progress === "object" ? item.progress as Record<string, unknown> : {}
+                    const liveProgress = progress.live && typeof progress.live === "object" ? progress.live as Record<string, unknown> : {}
+                    return sum + Math.max(0, Number(liveProgress.failedObjects || 0))
+                  }, 0)
+                  migration = { ...migration, status: resolveMigrationQueueLifecycleStatus(migration.status, live), options: { ...migration.options, workerPoolLiveStats: { ...live.stats, failed: failedObjects } } }
                 }
               } catch {
                 // Fall back to the last Orchestrator projection if the queue database is briefly unreachable.
@@ -135,7 +137,14 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
             } else {
               safeEnqueue(encoder.encode(": keepalive\n\n"))
             }
-            nextDelay = directQueue ? 30_000 : ["running", "verifying", "queued"].includes(migration.status) ? 10_000 : 30_000
+            const activeMigration = ["running", "verifying", "queued"].includes(String(migration.status).toLowerCase())
+            const scanning = items.some((item) => {
+              const progress = item.progress && typeof item.progress === "object" ? item.progress as Record<string, unknown> : {}
+              return ["pending", "running", "scanning"].includes(String(progress.sourceScanStatus ?? "").toLowerCase())
+            }) || (activeMigration && /scann|building migration queue/i.test(String(migration.syncMessage ?? "")))
+            // Scanner cursors and queue materialization advance independently of
+            // the browser. Poll saved state frequently enough to keep the view live.
+            nextDelay = scanning ? 5_000 : activeMigration ? 10_000 : 30_000
           } catch (e: unknown) {
             const message =
               typeof e === "object" && e !== null && "message" in e

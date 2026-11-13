@@ -17,7 +17,6 @@ import {
   Square,
   ShieldCheck,
   Trash2,
-  ListTodo,
   Users,
 } from "lucide-react"
 
@@ -75,6 +74,8 @@ type Migration = {
     executionMode?: "super_slurper" | "migration_workers"
     workerGeneration?: number
     workerShardCount?: number
+    workerPoolQueueSeeding?: boolean
+    workerPoolLiveStats?: Record<string, number>
     overwrite?: boolean
     concurrency?: number
     pathPrefix?: string | null
@@ -245,7 +246,9 @@ function statusBadge(
   if (s === "verifying") return <Badge className="bg-purple-600">Verifying</Badge>
   if (s === "scanning") return <Badge className="bg-sky-600">Scanning</Badge>
   if (s === "queued") return <Badge variant="secondary">Queued</Badge>
+  if (s === "retrying") return <Badge className="bg-amber-600">Retrying</Badge>
   if (s === "running") return <Badge className="bg-primary text-primary-foreground">Running</Badge>
+  if (s === "awaiting_verification") return <Badge className="bg-purple-600">Awaiting verification</Badge>
   if (s === "progress_fetch_failed") return <Badge className="bg-primary text-primary-foreground">Running</Badge>
   if (s === "paused") return <Badge className="bg-yellow-600">Paused</Badge>
   if (s === "failed") return <Badge className="bg-red-600">Failed</Badge>
@@ -265,16 +268,18 @@ function statusBadge(
 
 function migrationWorkerBadge(status: string | undefined) {
   const value = String(status || "").toLowerCase()
-  if (value === "completed") return <Badge className="bg-green-600">Worker completed</Badge>
-  if (value === "deploying") return <Badge className="bg-yellow-600">Worker deploying</Badge>
-  if (value === "aborting") return <Badge className="bg-yellow-600">Worker stopping</Badge>
-  if (value === "running") return <Badge className="bg-primary text-primary-foreground">Worker running</Badge>
-  if (value === "verifying") return <Badge className="bg-purple-600">Worker verifying</Badge>
+  if (value === "processing") return <Badge variant="secondary">Preparing queue</Badge>
+  if (value === "completed") return <Badge className="bg-green-600">Completed</Badge>
+  if (value === "deploying" || value === "dispatching") return <Badge className="bg-yellow-600">Dispatching workers</Badge>
+  if (value === "aborting" || value === "stopping_workers") return <Badge className="bg-yellow-600">Stopping workers</Badge>
+  if (value === "finalizing") return <Badge className="bg-purple-600">Finalizing</Badge>
+  if (value === "ready_to_complete") return <Badge className="bg-purple-600">Ready to complete</Badge>
+  if (value === "running") return <Badge className="bg-primary text-primary-foreground">Running</Badge>
   if (value === "claimed") return <Badge className="bg-sky-600">Worker claimed</Badge>
-  if (value === "pending" || value === "queued") return <Badge variant="secondary">Worker queued</Badge>
-  if (value === "failed") return <Badge className="bg-red-600">Worker failed</Badge>
-  if (value === "canceled" || value === "aborted") return <Badge variant="outline">Worker stopped</Badge>
-  return <Badge variant="outline">{value || "Worker idle"}</Badge>
+  if (value === "pending" || value === "queued") return <Badge variant="secondary">Dispatching workers</Badge>
+  if (value === "failed") return <Badge className="bg-red-600">Failed</Badge>
+  if (value === "canceled" || value === "aborted") return <Badge variant="outline">Stopped</Badge>
+  return <Badge variant="outline">{value || "Not dispatched"}</Badge>
 }
 
 function migrationStatusBadge(status: string | undefined) {
@@ -333,8 +338,12 @@ function mergeIncomingItem(prev: MigrationItem | undefined, next: MigrationItem)
   const mergedLive = {
     ...nextLive,
     totalObjects: Math.max(prevLive.totalObjects, nextLive.totalObjects),
-    transferredObjects: Math.max(prevLive.transferredObjects, nextLive.transferredObjects),
-    transferredBytes: Math.max(prevLive.transferredBytes, nextLive.transferredBytes),
+    transferredObjects: isTerminalBucketDisplayStatus(nextLive.status)
+      ? nextLive.transferredObjects
+      : Math.max(prevLive.transferredObjects, nextLive.transferredObjects),
+    transferredBytes: isTerminalBucketDisplayStatus(nextLive.status)
+      ? nextLive.transferredBytes
+      : Math.max(prevLive.transferredBytes, nextLive.transferredBytes),
     skippedObjects: isTerminalBucketDisplayStatus(nextLive.status)
       ? nextLive.skippedObjects
       : Math.max(prevLive.skippedObjects, nextLive.skippedObjects),
@@ -346,7 +355,9 @@ function mergeIncomingItem(prev: MigrationItem | undefined, next: MigrationItem)
       : Math.max(prevLive.verifyIssues, nextLive.verifyIssues),
   }
 
-  if (isTerminalBucketDisplayStatus(prevLive.status) && !isTerminalBucketDisplayStatus(nextLive.status)) {
+  if (normalizeStatus(nextLive.status) === "retrying") {
+    mergedLive.status = "retrying"
+  } else if (isTerminalBucketDisplayStatus(prevLive.status) && !isTerminalBucketDisplayStatus(nextLive.status) && nextLive.awaitingVerification !== true) {
     mergedLive.status = prevLive.status
   } else if (
     !isTerminalBucketDisplayStatus(prevLive.status) &&
@@ -738,7 +749,6 @@ export default function MigrationDetailsPage() {
   const [busyAction, setBusyAction] = React.useState<string | null>(null)
   const [busyItemAction, setBusyItemAction] = React.useState<Record<string, string>>({})
   const [deleteOpen, setDeleteOpen] = React.useState(false)
-  const [manualCompleteOpen, setManualCompleteOpen] = React.useState(false)
   const [logsOpen, setLogsOpen] = React.useState(false)
   const [logsItemId, setLogsItemId] = React.useState<string | null>(null)
   const [failedOpen, setFailedOpen] = React.useState(false)
@@ -870,13 +880,21 @@ export default function MigrationDetailsPage() {
 
   const getBucketSnapshot = React.useCallback((item: MigrationItem) => {
     const snapshot = getMergedBucketSnapshot(item)
-    if (["canceled", "cancelled", "aborted"].includes(normalizeStatus(migration?.status))) {
+    const migrationStatus = normalizeStatus(migration?.status)
+    if (["canceled", "cancelled", "aborted"].includes(migrationStatus)) {
       return { ...snapshot, displayStatus: "aborted", queued: 0 }
+    }
+    if (["failed", "verification_failed"].includes(migrationStatus)) {
+      const bucketStatus = normalizeStatus(snapshot.displayStatus)
+      const bucketAlreadyTerminal = isCompletedStatus(bucketStatus) || isFailedLikeStatus(bucketStatus) || isAbortedStatus(bucketStatus)
+      if (!bucketAlreadyTerminal) {
+        return { ...snapshot, displayStatus: migrationStatus }
+      }
     }
     return snapshot
   }, [migration?.status])
 
-  const readBucketSettingsStatus = (item: MigrationItem): "syncing" | "synced" | "failed" | null => {
+  const readBucketSettingsStatus = (item: MigrationItem): "pending" | "syncing" | "synced" | "failed" | null => {
     const progress = isRecord(item.progress) ? item.progress : {}
     const orchestratorSettings = isRecord(progress.orchestratorSettings) ? progress.orchestratorSettings : null
     const settingsSync = isRecord(progress.settingsSync) ? progress.settingsSync : null
@@ -884,10 +902,10 @@ export default function MigrationDetailsPage() {
     if (status === "syncing") return "syncing"
     if (status === "synced" || status === "completed") return "synced"
     if (status === "failed") return "failed"
-    if (status === "pending") return "syncing"
+    if (status === "pending") return "pending"
     return null
   }
-  const showSettingsColumn = items.some((item) => readBucketSettingsStatus(item) !== null)
+  const showSettingsColumn = items.some((item) => readBucketSettingsStatus(item) !== null || isCompletedStatus(getItemStatus(item)))
 
   const bucketCounts = React.useMemo(() => {
     let completed = 0
@@ -1008,21 +1026,14 @@ export default function MigrationDetailsPage() {
   )
 
   const overviewBadgeStatus = React.useMemo(() => {
-    if (migration && ["completed", "failed", "verification_failed", "canceled"].includes(migration.status)) return migration.status
-    if (migration?.status === "verifying" && migration.syncMessage?.toLowerCase().includes("settings")) return "verifying"
-    if (bucketCounts.scanning > 0) return "scanning"
-    if (bucketCounts.running > 0) return "running"
-    if (bucketCounts.verifying > 0) return "verifying"
-    if (bucketCounts.failed > 0) return "failed"
-    if (bucketCounts.verificationFailed > 0) return "verification_failed"
-    if (bucketCounts.aborted > 0 && bucketCounts.completed + bucketCounts.failed + bucketCounts.aborted === bucketCounts.total && bucketCounts.failed === 0)
-      return "aborted"
-    if (bucketCounts.completed === bucketCounts.total && bucketCounts.total > 0) return "completed"
+    // The Overview badge represents the migration lifecycle owned by the
+    // orchestrator. Bucket and queue projections must never promote it to a
+    // terminal state independently.
     return migration?.status ?? "draft"
-  }, [bucketCounts, migration])
+  }, [migration?.status])
 
   const effectiveMigrationStatus = React.useMemo(() => {
-    if (overviewBadgeStatus === "aborted") return "canceled"
+    if (String(overviewBadgeStatus) === "aborted") return "canceled"
     return overviewBadgeStatus
   }, [overviewBadgeStatus])
 
@@ -1070,7 +1081,7 @@ export default function MigrationDetailsPage() {
   }, [loadInitial])
 
   const runMigrationAction = React.useCallback(
-    async (action: "pause_all" | "resume_all" | "cancel_migration" | "mark_completed" | "retry_migration" | "repair_migration" | "verify_all" | "settings_sync") => {
+    async (action: "pause_all" | "resume_all" | "cancel_migration" | "retry_migration" | "repair_migration" | "verify_all" | "settings_sync") => {
       if (!id) return
       if (busyAction) return
       setBusyAction(action)
@@ -1079,7 +1090,7 @@ export default function MigrationDetailsPage() {
         const res = await postJsonWithTimeout({
           url: `/api/migrations/${encodeURIComponent(id)}/action`,
           body: { action },
-          timeoutMs: action === "settings_sync" || action === "mark_completed" ? 120_000 : 12_000,
+          timeoutMs: action === "settings_sync" ? 120_000 : 12_000,
         })
         const json: unknown = await res.json().catch(() => ({}))
         const errorMessage = isRecord(json) && typeof json.error === "string" ? json.error : "Unable to run action"
@@ -1549,10 +1560,11 @@ export default function MigrationDetailsPage() {
       meta: { width: "min-w-[130px]", align: "center" },
       cell: ({ row }: { row: { original: MigrationItem } }) => {
         const item = row.original
-        const settingsStatus = readBucketSettingsStatus(item) ?? (isCompletedStatus(getItemStatus(item)) ? "syncing" : null)
+        const settingsStatus = readBucketSettingsStatus(item) ?? (isCompletedStatus(getItemStatus(item)) ? "pending" : null)
         if (!settingsStatus) return <span className="text-xs text-muted-foreground">—</span>
         if (settingsStatus === "synced") return <Badge className="bg-green-600">Synced</Badge>
         if (settingsStatus === "failed") return <Badge className="bg-red-600">Failed</Badge>
+        if (settingsStatus === "pending") return <Badge variant="secondary">Pending</Badge>
         return <Badge className="bg-purple-600">Syncing</Badge>
       },
     } satisfies ColumnDef<MigrationItem, unknown>] : []),
@@ -1747,8 +1759,6 @@ export default function MigrationDetailsPage() {
                 })
               const settingsSyncInProgress =
                 migration.syncStatus === "syncing" || items.some((item) => readBucketSettingsStatus(item) === "syncing")
-              const showMarkCompleted =
-                allBucketsTerminal && !["completed", "failed"].includes(String(effectiveMigrationStatus)) && !settingsSyncFailed
 
               return (
                 <>
@@ -1848,17 +1858,6 @@ export default function MigrationDetailsPage() {
                     </Button>
                   ) : null}
 
-                  {showMarkCompleted ? (
-                    <Button
-                      onClick={() => setManualCompleteOpen(true)}
-                      loading={busyAction === "mark_completed"}
-                      disabled={Boolean(busyAction)}
-                      variant="secondary"
-                    >
-                      {busyAction !== "mark_completed" ? <CheckCircle2 className="h-4 w-4 mr-0" /> : null}
-                      Mark completed
-                    </Button>
-                  ) : null}
                 </>
               )
             })()}
@@ -1877,30 +1876,48 @@ export default function MigrationDetailsPage() {
               const runningRuns = currentRuns.filter((run) => String(run.status).toLowerCase() === "running")
               const latestRun = [...currentRuns].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))[0]
               const latestRunStatus = String(latestRun?.status || "").toLowerCase()
-              // Cancellation is still in progress only while a worker is
-              // actually heartbeating, or while an undispatched pending run
-              // has not received the durable abort intent. An offline run
-              // with abortRequested must not leave the card on "stopping"
-              // forever after GitHub has already terminated it.
-              const stoppingRuns = currentRuns.filter((run) =>
-                run.online || (String(run.status).toLowerCase() === "pending" && !run.abortRequested)
-              )
+              // This badge follows the worker-pool job lifecycle. Bucket
+              // verification continues independently after the pool finishes.
               const migrationStatus = String(migration.status || "").toLowerCase()
               const canAbortPool = ["running", "verifying"].includes(migrationStatus)
-              const status = ["completed"].includes(migrationStatus)
-                ? "completed"
-                : ["failed", "verification_failed"].includes(migrationStatus)
-                  ? stoppingRuns.length > 0 ? "aborting" : "failed"
-                  : ["canceled", "cancelled", "aborted"].includes(migrationStatus)
-                    ? stoppingRuns.length > 0 ? "aborting" : "aborted"
-                    : migrationStatus === "verifying"
-                      ? "verifying"
-                      : runningRuns.length > 0
-                        ? "running"
-                        : ["pending", "queued", "created", "dispatching"].includes(latestRunStatus)
-                          ? "deploying"
-                          : "queued"
-              const queueRemaining = items.reduce((sum, item) => sum + getBucketSnapshot(item).queued, 0)
+              const poolStats = migration.options.workerPoolLiveStats || {}
+              const poolTotalJobs = Number(poolStats.totalJobs || 0)
+              const poolRemainingJobs = Number(poolStats.remainingJobs || 0)
+              const poolFailedJobs = Number(poolStats.failedJobs || 0)
+              const poolCanceledJobs = Number(poolStats.canceledJobs || 0)
+              const poolTerminalJobs = Number(poolStats.completedJobs || 0) + poolFailedJobs + poolCanceledJobs
+              const poolQueueFinished = poolTotalJobs > 0 && poolRemainingJobs === 0 && poolTerminalJobs >= poolTotalJobs && poolFailedJobs === 0 && poolCanceledJobs === 0
+              const verificationComplete = items.length > 0 && items.every((item) => {
+                const verification = item.verificationState
+                return verification && ["completed", "verified"].includes(String(verification.status).toLowerCase())
+                  && Number(verification.missingObjects || 0) === 0
+                  && Number(verification.mismatchedObjects || 0) === 0
+                  && Number(verification.extraObjects || 0) === 0
+              })
+              const hasStopIntent = currentRuns.some((run) => run.online && run.abortRequested)
+              const status = ["failed", "verification_failed"].includes(migrationStatus)
+                ? activeRuns.length > 0 ? "stopping_workers" : "failed"
+                : ["canceled", "cancelled", "aborted"].includes(migrationStatus)
+                  ? activeRuns.length > 0 ? "stopping_workers" : "aborted"
+                  : hasStopIntent
+                    ? "stopping_workers"
+                    : migrationStatus === "completed"
+                      ? activeRuns.length > 0 ? "stopping_workers" : "completed"
+                      : poolFailedJobs > 0 && poolRemainingJobs === 0
+                        ? "failed"
+                        : poolCanceledJobs > 0 && poolRemainingJobs === 0
+                          ? "aborted"
+                          : poolQueueFinished
+                            ? activeRuns.length > 0 ? "finalizing" : verificationComplete ? "ready_to_complete" : "completed"
+                        : migration.options.workerPoolQueueSeeding
+                          ? "processing"
+                          : runningRuns.length > 0 || Number(poolStats.runningJobs || 0) > 0
+                            ? "running"
+                            : ["pending", "queued", "created", "dispatching"].includes(latestRunStatus) || Number(poolStats.queuedJobs || 0) > 0
+                              ? "dispatching"
+                              : migrationStatus === "verifying"
+                                ? activeRuns.length > 0 ? "finalizing" : "completed"
+                                : "dispatching"
               const lastActivityAt = latestRun?.lastHeartbeatAt || latestRun?.updatedAt || migration.updatedAt
 
               return (
@@ -1912,7 +1929,7 @@ export default function MigrationDetailsPage() {
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-4">
-                    <dl className="grid gap-y-4 border-y py-4 sm:grid-cols-2 lg:grid-cols-4">
+                    <dl className="grid gap-y-4 border-y py-4 sm:grid-cols-2 lg:grid-cols-3">
                       <div className="flex min-w-0 items-start gap-3 sm:px-3 lg:border-r lg:first:pl-0">
                         <Users className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0">
@@ -1925,13 +1942,6 @@ export default function MigrationDetailsPage() {
                         <div className="min-w-0">
                           <dt className="text-xs font-medium text-muted-foreground">Transferred</dt>
                           <dd className="mt-1 truncate text-sm font-medium tabular-nums">{formatNumber(overviewProgress.transferred)}</dd>
-                        </div>
-                      </div>
-                      <div className="flex min-w-0 items-start gap-3 sm:px-3 lg:border-r">
-                        <ListTodo className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-                        <div className="min-w-0">
-                          <dt className="text-xs font-medium text-muted-foreground">Queue remaining</dt>
-                          <dd className="mt-1 truncate text-sm font-medium tabular-nums">{formatNumber(queueRemaining)}</dd>
                         </div>
                       </div>
                       <div className="flex min-w-0 items-start gap-3 sm:px-3 lg:pr-0">
@@ -2405,31 +2415,6 @@ export default function MigrationDetailsPage() {
           Delete migration
         </Button>
       </div>
-
-      <AlertDialog open={manualCompleteOpen} onOpenChange={setManualCompleteOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Mark migration completed?</AlertDialogTitle>
-            <AlertDialogDescription>
-              This will mark the migration as completed and switch the active Cloudflare account to the migrated target account.
-              The previous active account will be disabled. There is no automatic rollback after this switch.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={Boolean(busyAction)}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={() => {
-                setManualCompleteOpen(false)
-                void runMigrationAction("mark_completed")
-              }}
-              disabled={Boolean(busyAction)}
-            >
-              {busyAction === "mark_completed" ? <Spinner className="mr-0" /> : null}
-              Confirm
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>

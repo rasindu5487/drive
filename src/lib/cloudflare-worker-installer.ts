@@ -4,7 +4,7 @@ import { queryDb, withDbAdvisoryLock, withDbTransaction } from "@/lib/db"
 import { getBackendOrchestratorSettings } from "@/lib/backend-orchestrator-settings-store"
 import { getMigrationOrchestratorSettings } from "@/lib/migration-orchestrator-settings-store"
 import { getMigrationWorkerSettings } from "@/lib/migration-worker-settings-store"
-import { syncAllGitHubWorkerSecretsWithinInstallerLock } from "@/lib/github-worker-secrets"
+import { markGitHubWorkerDispatchConfigurationReadyWithinInstallerLock } from "@/lib/github-worker-secrets"
 import { runtimeHealthError } from "./cloudflare-worker-health.cjs"
 
 export type HostedWorker = "backend" | "scanner" | "migration"
@@ -436,6 +436,10 @@ async function uploadWorker(input: { worker: HostedWorker; token: string; accoun
     { type: "plain_text", name: "DISABLE_POSTGRES_SSL", text: disablePostgresSsl ? "1" : "0" },
     { type: "plain_text", name: "GITHUB_WORKER_SOURCE_REPO", text: process.env.GITHUB_WORKER_SOURCE_REPO?.trim() || "iamnadith/Drive" },
   ]
+  if (worker === "scanner") {
+    const scannerUrl = state.workers.scanner.url || await workersDevUrl(token, accountId, state.workers.scanner.scriptName)
+    bindings.push({ type: "plain_text", name: "FILE_SCANNER_URL", text: scannerUrl })
+  }
   const names = resourceNames()
   if (worker === "scanner") bindings.push({ type: "queue", name: "FILE_SCAN_QUEUE", queue_name: names.scannerQueue })
   if (worker === "migration") bindings.push({ type: "queue", name: "GITHUB_DISPATCH_QUEUE", queue_name: names.migrationQueue })
@@ -698,7 +702,9 @@ export function cloudflareInstallationReady(installation: Awaited<ReturnType<typ
   return ORDER.every((worker) => {
     const current = installation.workers[worker]
     const checkedAt = current.lastCheckedAt ? new Date(current.lastCheckedAt).getTime() : 0
-    return current.deployed === true && current.verified === true && Boolean(current.url && current.deployedAt && current.verifiedAt) && Number.isFinite(checkedAt) && checkedAt > 0
+    // `deployedAt` and `verifiedAt` are display metadata. A successful,
+    // authenticated health check is the evidence that the Worker is live.
+    return current.deployed === true && current.verified === true && Boolean(current.url) && Number.isFinite(checkedAt) && checkedAt > 0
   })
 }
 
@@ -735,6 +741,7 @@ export async function installCloudflareWorkers(input: { mode: InstallMode; token
     const previousRuntime = await currentRuntimeSnapshot()
     let githubSecretsSynchronized = false
     let workerSharedSecretForSync = ""
+    let workerBindingsMayHaveChanged = false
     const hasSuppliedToken = ORDER.some((worker) => Boolean(String(input.tokens[worker] || "").trim()))
     if (previous?.status === "ready" && !input.restart && !input.checkForUpdates && !input.forceRedeploy && !hasSuppliedToken) return getCloudflareInstallation()
     const supplied = input.mode === "single"
@@ -797,7 +804,7 @@ export async function installCloudflareWorkers(input: { mode: InstallMode; token
       for (const worker of ORDER) {
         const current = state.workers[worker]
         const artifactEntry = manifest.workers[worker]
-        const artifactMatches = current.releaseVersion === manifest.version && current.artifactSha256 === artifactEntry.sha256.toLowerCase()
+        const artifactMatches = current.artifactSha256 === artifactEntry.sha256.toLowerCase()
         // A failed runtime verification can mean the Worker bindings drifted
         // from the dashboard's authoritative settings even when the script
         // checksum is unchanged. Repair must re-upload the script so its
@@ -805,12 +812,22 @@ export async function installCloudflareWorkers(input: { mode: InstallMode; token
         if (input.forceRedeploy || !current.deployed || !current.verified || !artifactMatches) {
           current.deployed = false; current.verified = false; current.verifiedAt = undefined; current.latencyMs = undefined; current.build = undefined
           state.workers[worker].phase = "uploading"; state.workers[worker].error = undefined; state.step = `${worker}_uploading`; await saveState(state)
+          // Once a script upload starts, Cloudflare may have accepted its new
+          // secret even if a later subdomain, health, or runtime check fails.
+          // From this point the old panel secret is no longer safe to restore.
+          workerBindingsMayHaveChanged = true
           await uploadWorker({ worker, token: tokens[worker], accountId: accounts[worker].id, hyperdriveId: state.hyperdrives![accounts[worker].id].id, entry: artifactEntry, code: releaseArtifacts[worker], state })
           state.workers[worker].phase = "configuring"; state.step = `${worker}_configuring`; await saveState(state)
           state.workers[worker].url = await workersDevUrl(tokens[worker], accounts[worker].id, state.workers[worker].scriptName)
           state.workers[worker].deployed = true; state.workers[worker].phase = "deployed"; state.workers[worker].deployedAt = new Date().toISOString()
           state.workers[worker].releaseVersion = manifest.version; state.workers[worker].artifactSha256 = artifactEntry.sha256.toLowerCase()
           state.step = `${worker}_deployed`; await saveState(state)
+        } else {
+          // A release can update one Worker bundle. Advance unchanged workers'
+          // release metadata without uploading their identical script again.
+          current.releaseVersion = manifest.version
+          current.artifactSha256 = artifactEntry.sha256.toLowerCase()
+          await saveState(state)
         }
       }
       await configureConsumer(tokens.scanner, accounts.scanner.id, names.scannerQueue, names.scannerDlq, state.workers.scanner.scriptName, 15)
@@ -838,13 +855,13 @@ export async function installCloudflareWorkers(input: { mode: InstallMode; token
       const synchronizedConfigurationMatches = workerSettings.synchronizedServerUrl === state.workers.migration.url
         && workerSettings.synchronizedSecretHash === createHash("sha256").update(workerSettings.sharedSecret).digest("hex")
       if (migrationUrlChanged || workerSettings.secretSyncStatus !== "ready" || !synchronizedConfigurationMatches) {
-        state.step = "github_worker_secrets_syncing"; await saveState(state)
-        await syncAllGitHubWorkerSecretsWithinInstallerLock({
+        state.step = "worker_dispatch_config_validating"; await saveState(state)
+        await markGitHubWorkerDispatchConfigurationReadyWithinInstallerLock({
           serverUrl: state.workers.migration.url || "",
           sharedSecret: workerSettings.sharedSecret,
         })
         githubSecretsSynchronized = true
-        state.step = "github_worker_secrets_ready"; await saveState(state)
+        state.step = "worker_dispatch_config_ready"; await saveState(state)
       }
       await saveRuntimeConfiguration(state, true)
       await queryDb(`insert into drive_app_settings(key,value,updated_at) values('cloudflare-worker-hosting',$1::jsonb,now()) on conflict(key) do update set value=excluded.value,updated_at=now()`, [JSON.stringify({ mode: "automatic" })])
@@ -857,14 +874,21 @@ export async function installCloudflareWorkers(input: { mode: InstallMode; token
       // must not leave unrelated running migrations switched off indefinitely.
       let runtimeRestoreError: string | null = null
       if (githubSecretsSynchronized && previousRuntime.migration.orchestratorUrl) {
-        await syncAllGitHubWorkerSecretsWithinInstallerLock({
+        await markGitHubWorkerDispatchConfigurationReadyWithinInstallerLock({
           serverUrl: previousRuntime.migration.orchestratorUrl,
           sharedSecret: workerSharedSecretForSync,
         }).catch(() => undefined)
       }
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          await writeRuntimeSnapshot(previousRuntime)
+          if (workerBindingsMayHaveChanged) {
+            // Keep the panel's credentials aligned with the uploaded Worker.
+            // Disable scheduling until a later successful verification; never
+            // roll back credentials underneath a live deployed script.
+            await saveRuntimeConfiguration(state, false)
+          } else {
+            await writeRuntimeSnapshot(previousRuntime)
+          }
           runtimeRestoreError = null
           break
         } catch (restoreError) {

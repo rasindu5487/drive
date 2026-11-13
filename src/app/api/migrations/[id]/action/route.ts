@@ -93,6 +93,22 @@ async function wakeMigrationOrchestrator(options?: { requireFileScanner?: boolea
 }
 
 async function reserveMigrationWorkerGeneration(migrationId: string, expectedStatus: string, itemIds: string[], action: "repair_migration" | "retry_migration") {
+  // Dispatch intents that never left the Orchestrator's local queue cannot
+  // have a live GitHub process. Close them before reserving the next
+  // generation; otherwise an aborted, never-submitted intent can block retry
+  // forever even though every actual workflow run has stopped.
+  await queryDb(`
+    update drive_agent_runs
+    set status='canceled',summary='Canceled orphaned dispatch intent before a new worker generation',completed_at=now(),updated_at=now()
+    where run_type='github_dispatch' and status='pending' and external_run_id is null
+      and payload->>'migrationId'=$1
+      and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=(
+        select greatest(1,coalesce(nullif(options->>'workerGeneration','')::int,1)) from drive_migrations where id=$1
+      )
+      and payload->>'phase' in('created','queued')
+      and payload->>'githubAbortRequestedAt' is not null
+  `, [migrationId])
+
   const result = await queryDb<{ generation: string }>(`
     with claimed as (
       update drive_migrations m
@@ -115,12 +131,17 @@ async function reserveMigrationWorkerGeneration(migrationId: string, expectedSta
       returning m.id, m.options->>'workerGeneration' generation
     ), reset_items as (
       update drive_migration_items i
-      set slurper_job_id=null,slurper_status='queued',
+      set slurper_job_id=null,slurper_status='running',
           progress=(coalesce(i.progress,'{}'::jsonb)||jsonb_build_object(
             'stage','awaiting_source_scan',
             'migrationInventory',jsonb_build_object('generation',claimed.generation::int,'status','pending'),
-            'migrationQueue',jsonb_build_object('generation',claimed.generation::int,'status','pending'),
-            'repairWorker',null,'live',null,
+            'migrationQueue',jsonb_build_object('generation',claimed.generation::int,'status','pending',
+              'retryBaseline',jsonb_build_object(
+                'totalObjects',coalesce(nullif(i.progress->'live'->>'totalObjects','')::bigint,i.source_objects,0),
+                'transferredObjects',coalesce(nullif(i.progress->'live'->>'transferredObjects','')::bigint,0),
+                'skippedObjects',coalesce(nullif(i.progress->'live'->>'skippedObjects','')::bigint,0),
+                'sourceBytes',coalesce(nullif(i.progress->'live'->>'sourceBytes','')::bigint,i.source_bytes,0))),
+            'repairWorker',null,'live',jsonb_build_object('status','retrying','workerStage','scanning','updatedAt',now()),
             'lastAction',jsonb_build_object('action',$4::text,'at',now())
           )),
           last_progress_at=now(),updated_at=now()
@@ -576,108 +597,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     }
 
     if (action === "mark_completed") {
-      await updateMigration(id, {
-        status: "verifying",
-        completedAt: null,
-        syncStatus: "syncing",
-        syncMessage: "Syncing settings",
-        lastSyncedAt: now,
-        options: { ...migration.options, manualCompleted: true, targetActivatedAt: undefined },
-      })
-      let settingsSyncWarning = ""
-      try {
-        await syncMigrationBucketSettings(id)
-      } catch (error: unknown) {
-        settingsSyncWarning = error instanceof Error ? error.message : "Settings sync failed"
-      }
-      if (settingsSyncWarning) {
-        const failedAt = new Date().toISOString()
-        await updateMigration(id, {
-          status: "verifying",
-          completedAt: null,
-          syncStatus: "error",
-          syncMessage: settingsSyncWarning,
-          lastSyncedAt: failedAt,
-          options: {
-            ...migration.options,
-            manualCompleted: true,
-            targetActivatedAt: undefined,
-            ...(isPermanentAccountCommunicationFailure(settingsSyncWarning)
-              ? { historyReadOnlyAt: failedAt, historyReadOnlyReason: "Cloudflare account communication failed during settings sync" }
-              : {}),
-          },
-        })
-        return NextResponse.json({ error: `Settings synchronization failed; the migration remains verifying: ${settingsSyncWarning}` }, { status: 502 })
-      }
-      const completedAt = new Date().toISOString()
-      let activationError = ""
-      try {
-        await activateAccountForCompletedMigration({ targetAccountId: migration.targetAccountId, completedAt })
-      } catch (error: unknown) {
-        activationError = error instanceof Error ? error.message : "Failed to activate migrated account"
-      }
-      if (activationError) {
-        const failedAt = new Date().toISOString()
-        await updateMigration(id, {
-          status: "verifying",
-          completedAt: null,
-          syncStatus: "error",
-          syncMessage: `Settings synced, but target activation failed: ${activationError}`,
-          lastSyncedAt: failedAt,
-          options: {
-            ...migration.options,
-            manualCompleted: true,
-            targetActivatedAt: undefined,
-            ...(isPermanentAccountCommunicationFailure(activationError)
-              ? { historyReadOnlyAt: failedAt, historyReadOnlyReason: "Target account activation is unavailable" }
-              : {}),
-          },
-        })
-        return NextResponse.json({ error: `Target account activation failed; the migration remains verifying: ${activationError}` }, { status: 502 })
-      }
-      await updateMigration(id, {
-        status: "completed",
-        completedAt,
-        syncStatus: "ok",
-        syncMessage: "",
-        lastSyncedAt: completedAt,
-        options: {
-          ...migration.options,
-          manualCompleted: true,
-          targetActivatedAt: completedAt,
-        },
-      })
-      const afterAccounts = await getAllAccounts()
-      await recordActivity({
-        actorUserId,
-        action: "migration.completed_activate_target",
-        entityType: "migration",
-        entityId: id,
-        entityLabel: `Migration ${id}`,
-        summary: "Marked migration completed and activated target account",
-        detail: "Completed migrations permanently activate the target account and disable the previous active account.",
-        before: {
-          migration,
-          accounts: accounts.map((account) => ({
-            id: account.id,
-            label: account.label,
-            status: account.status,
-            lastMigrated: account.lastMigrated,
-          })),
-        },
-        after: {
-          accounts: afterAccounts.map((account) => ({
-            id: account.id,
-            label: account.label,
-            status: account.status,
-            lastMigrated: account.lastMigrated,
-          })),
-        },
-        undoable: false,
-        undoReason: "Completed migrations permanently change the active account. Disabled accounts cannot be restored.",
-        ...getRequestActivityContext(request),
-      })
-      return NextResponse.json({ ok: true }, { status: 200 })
+      return NextResponse.json({ error: "Migration completion is owned by the orchestrator and requires successful bucket verification." }, { status: 409 })
     }
 
     if (action === "verify_all") {
@@ -808,6 +728,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           workerRepairMismatchedObjects: false,
           manualCompleted: false,
           targetActivatedAt: undefined,
+          queueCleanupPending: false,
+          queueCleanupCompleteAt: null,
         },
       })
       await wakeMigrationOrchestrator()
@@ -817,8 +739,27 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
     if (action === "retry_migration") {
       const workerMode = migration.options.executionMode === "migration_workers"
+      const terminalWorkerMigration = workerMode && ["failed", "verification_failed", "canceled", "aborted"].includes(normalizeStatus(migration.status))
       const candidates = items.filter((item) => {
         const s = normalizeStatus(item.slurperStatus)
+        if (workerMode) {
+          const progress = isRecord(item.progress) ? item.progress : {}
+          const live = isRecord(progress.live) ? progress.live : {}
+          const fileVerification = isRecord(progress.fileVerification) ? progress.fileVerification : {}
+          const verify = isRecord(progress.verify) ? progress.verify : {}
+          const verificationFailed = s === "verification_failed" || verify.status === "error" ||
+            (fileVerification.status === "completed" && (Number(fileVerification.missing) > 0 || Number(fileVerification.mismatched) > 0))
+          const transferFailed = s === "failed" || String(live.status || "").toLowerCase() === "failed" || Number(live.failedObjects || 0) > 0
+          // A terminal migration can leave buckets queued or marked verifying
+          // even though their verification row is still pending and has no
+          // worker lease. Include those incomplete buckets in an explicit
+          // retry so a new generation can rescan and resume them safely.
+          const stranded = terminalWorkerMigration && (
+            ["queued", "running", "scanning", "verifying", "awaiting_verification", "retrying"].includes(s) ||
+            ["queued", "running", "scanning", "verifying", "awaiting_verification", "retrying"].includes(String(live.status || "").toLowerCase())
+          )
+          return verificationFailed || transferFailed || stranded
+        }
         const verifyStatus = readVerifyStatus(
           isRecord(item.progress) ? (item.progress as Record<string, unknown>) : {}
         )
@@ -827,8 +768,28 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       })
 
       let workerGeneration = 0
+      let workerRetryObjectKeysByItem: Record<string, string[]> | undefined
       if (workerMode) {
         if (!candidates.length) return NextResponse.json({ error: "No failed or incomplete buckets need a worker-pool retry" }, { status: 409 })
+        const failedObjects = await queryDb<{ item_id: string; object_key: string }>(`
+          select item_id,object_key from (
+            select i.id::text item_id,inv->>'key' object_key
+            from drive_repair_jobs j
+            join lateral jsonb_array_elements_text(coalesce(j.payload->'itemIds','[]'::jsonb)) linked(item_id) on true
+            join drive_migration_items i on i.id::text=linked.item_id and i.migration_id=j.migration_id
+            cross join lateral jsonb_array_elements(coalesce(j.payload->'inventoryObjects','[]'::jsonb)) inv
+            where j.migration_id=$1 and i.id=any($2::uuid[])
+              and (j.status='failed' or case when coalesce(j.result->'items'->0->>'failed','0') ~ '^[0-9]+$' then (j.result->'items'->0->>'failed')::int>0 else false end)
+            union
+            select d.migration_item_id::text,d.key from drive_bucket_verify_diffs d
+            where d.migration_item_id=any($2::uuid[]) and d.kind in('missing','size_mismatch')
+          ) failed_keys where nullif(object_key,'') is not null order by item_id,object_key
+        `, [id, candidates.map((item) => item.id)])
+        workerRetryObjectKeysByItem = {}
+        for (const row of failedObjects.rows) {
+          const keys = workerRetryObjectKeysByItem[row.item_id] || (workerRetryObjectKeysByItem[row.item_id] = [])
+          if (!keys.includes(row.object_key)) keys.push(row.object_key)
+        }
         const reserved = await reserveMigrationWorkerGeneration(id, migration.status, candidates.map((item) => item.id), "retry_migration")
         if (reserved === null) {
           return NextResponse.json({ error: "This worker-pool migration is active, or its previous workers are still stopping. Wait for the current attempt to finish before retrying." }, { status: 409 })
@@ -880,17 +841,20 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         status: "running",
         completedAt: null,
         syncStatus: "ok",
-        syncMessage:
-          candidates.length > 0
-            ? `Retry queued for ${candidates.length} bucket(s) with overwrite disabled`
-            : "No buckets require retry",
+        syncMessage: candidates.length > 0
+          ? workerMode
+            ? `Scanning ${candidates.length} failed bucket(s); retrying failed object keys with overwrite disabled`
+            : `Retry queued for ${candidates.length} bucket(s) with overwrite disabled`
+          : "No buckets require retry",
         lastSyncedAt: now,
         options: {
           ...migration.options,
           manualCompleted: false,
           targetActivatedAt: undefined,
+          queueCleanupPending: false,
+          queueCleanupCompleteAt: null,
           ...(workerMode
-            ? { workerGeneration }
+            ? { workerGeneration, overwrite: false, workerRetryFailedObjectsOnly: true, workerRetryObjectKeysByItem }
             : {}),
         },
       })

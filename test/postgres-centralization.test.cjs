@@ -17,6 +17,17 @@ test("build and runtime schema guards use the same schema version", () => {
   assert.equal(buildVersion, runtimeVersion)
 })
 
+test("analytics snapshot migration removes the old account primary key before allowing null account ids", () => {
+  for (const file of ["src/lib/db.ts", "workers/backend-orchestrator/src/index.ts"]) {
+    const source = read(file)
+    const dropPrimaryKey = source.indexOf("drop constraint if exists drive_analytics_active_account_snapshots_pkey")
+    const allowNullAccount = source.indexOf("alter column account_id drop not null")
+    assert.ok(dropPrimaryKey >= 0 && allowNullAccount > dropPrimaryKey, `${file} drops the old primary key first`)
+  }
+  assert.doesNotMatch(read("src/lib/db.ts"), /gen_random_bytes\(/)
+  assert.doesNotMatch(read("src/lib/project-operations-store.ts"), /gen_random_bytes\(/)
+})
+
 test("Vercel builds skip the database-backed schema installer by default", () => {
   const output = execFileSync(process.execPath, [path.join(root, "scripts/prepare-schema.mjs")], {
     cwd: root,
@@ -314,7 +325,8 @@ test("analytics aggregates bucket and verification summaries in one database rou
   const summary = analytics.slice(summaryStart, summaryEnd)
   assert.equal((summary.match(/queryDb</g) ?? []).length, 1)
   assert.match(summary, /bucket_status_counts as/i)
-  assert.match(summary, /join active_account/i)
+  assert.match(summary, /join public\.drive_accounts a on a\.id=s\.account_id and a\.status='active'/i)
+  assert.doesNotMatch(summary, /active_account as materialized/i)
   assert.match(summary, /order by created_at desc\s+limit 25/i)
   assert.match(summary, /order by updated_at desc nulls first[\s\S]*?limit 10/i)
   assert.match(summary, /drive_migration_item_failure_records/i)
@@ -333,6 +345,9 @@ test("analytics aggregates bucket and verification summaries in one database rou
   assert.match(summary, /from public\.drive_migrations[\s\S]*?order by created_at desc,id desc\s+limit 100/i)
   assert.match(summary, /from public\.drive_repair_jobs[\s\S]*?order by created_at desc,id desc\s+limit 100/i)
   assert.match(summary, /from public\.drive_analytics_active_account_snapshots[\s\S]*?limit 730/i)
+  assert.doesNotMatch(summary, /join active_account current_account on current_account\.id = snapshots\.account_id/i)
+  assert.match(summary, /where scope='system'/i)
+  assert.match(analytics, /activeAccounts\.reduce\(\(sum, account\) => sum \+ toNumber\(account\.totalBytes\)/)
   assert.doesNotMatch(analytics, /getUserSummary|listAnalyticsMigrations/)
   assert.doesNotMatch(analytics, /selectRows<BucketStatsRow>/)
   assert.doesNotMatch(analytics, /countRows\(/)

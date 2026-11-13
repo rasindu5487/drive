@@ -3,7 +3,7 @@ import { NextResponse } from "next/server"
 import { ensureDriveSchema, queryDb } from "@/lib/db"
 import { requireAdmin } from "@/lib/server-auth"
 import { getMigrationWorkerSettings } from "@/lib/migration-worker-settings-store"
-import { withMigrationQueueDatabase } from "@/lib/migration-queue-database"
+import { readMigrationQueueLiveProjectionFromClient, withMigrationQueueDatabase } from "@/lib/migration-queue-database"
 
 export const runtime = "nodejs"
 export const dynamic = "force-dynamic"
@@ -26,7 +26,7 @@ async function getDispatchedWorkers(migrationId: string, generation: number) {
       and greatest(1,coalesce(nullif(r.payload->>'workerGeneration','')::int,1))=$2
       and nullif(r.payload->>'workerInstanceId','') is not null
       and r.created_at>now()-interval '24 hours'
-    order by r.payload->>'workerInstanceId',r.created_at desc,r.updated_at desc limit 100`, [migrationId, generation])
+    order by r.payload->>'workerInstanceId',r.created_at desc,r.updated_at desc limit 1000`, [migrationId, generation])
   const value = rows.map((row) => ({
     id: String(row.payload && typeof row.payload === "object" ? (row.payload as Record<string, unknown>).workerInstanceId || row.id : row.id),
     agentId: row.agent_id,
@@ -53,6 +53,38 @@ async function getDispatchedWorkers(migrationId: string, generation: number) {
   return value
 }
 
+async function getBackendWorkerStatus(migrationId: string, generation: number) {
+  const [runs, state] = await Promise.all([
+    queryDb<Record<string, unknown>>(`select r.id,r.agent_id,r.status,r.external_run_id,r.payload,r.summary,r.error,r.created_at,r.updated_at,
+        a.github_repo_owner,a.github_repo_name
+      from drive_agent_runs r join drive_agents a on a.id=r.agent_id
+      where r.run_type='github_backend_dispatch' and r.payload->>'migrationId'=$1
+        and greatest(1,coalesce(nullif(r.payload->>'workerGeneration','')::int,1))=$2
+        and r.created_at>now()-interval '14 days'
+      order by r.created_at desc limit 100`, [migrationId, generation]),
+    queryDb<{ last_result: Record<string, unknown> | null }>(`select last_result from drive_migration_orchestrator_state where id=true limit 1`),
+  ])
+  const workerRuns = runs.rows.map((row) => {
+    const payload = isRecord(row.payload) ? row.payload : {}
+    return {
+      id: String(row.id),
+      agentId: String(row.agent_id || ""),
+      status: String(row.status || "pending"),
+      phase: String(payload.phase || "created"),
+      workerInstanceId: String(payload.workerInstanceId || ""),
+      externalRunId: row.external_run_id ? String(row.external_run_id) : undefined,
+      repository: [row.github_repo_owner, row.github_repo_name].filter(Boolean).join("/"),
+      summary: row.summary ? String(row.summary) : undefined,
+      error: row.error ? String(row.error) : undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  })
+  const lastResult = state.rows[0]?.last_result
+  const backendDispatch = isRecord(lastResult) && isRecord(lastResult.backendDispatch) ? lastResult.backendDispatch : null
+  return { backendWorkerRuns: workerRuns, backendDispatch }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null
 }
@@ -61,20 +93,71 @@ function hasCompleteSnapshot(snapshot: Record<string, unknown>) {
   return Array.isArray(snapshot.buckets) && Number.isFinite(Number(snapshot.totalJobs))
 }
 
+type QueueProjection = NonNullable<Awaited<ReturnType<typeof readMigrationQueueLiveProjectionFromClient>>>
+
+function projectQueueBuckets(projection: QueueProjection): Array<Record<string, unknown>> {
+  const buckets = new Map<string, Record<string, unknown>>()
+  for (const item of projection.items) {
+    const key = `${item.sourceBucket}\u0000${item.targetBucket}`
+    const current = buckets.get(key) ?? {
+      id: `${item.sourceBucket}:${item.targetBucket}`,
+      sourceBucket: item.sourceBucket,
+      targetBucket: item.targetBucket,
+      status: "completed",
+      totalObjects: 0,
+      queuedObjects: 0,
+      runningObjects: 0,
+      transferredObjects: 0,
+      skippedObjects: 0,
+      failedObjects: 0,
+      retryingObjects: 0,
+      sourceBytes: 0,
+      updatedAt: item.progress.live.updatedAt,
+    }
+    current.totalObjects = Number(current.totalObjects) + Number(item.progress.live.totalObjects || 0)
+    current.queuedObjects = Number(current.queuedObjects) + Number(item.progress.live.queuedObjects || 0)
+    current.runningObjects = Number(current.runningObjects) + Number(item.progress.live.runningJobs || 0)
+    current.transferredObjects = Number(current.transferredObjects) + Number(item.progress.live.transferredObjects || 0)
+    current.skippedObjects = Number(current.skippedObjects) + Number(item.progress.live.skippedObjects || 0)
+    current.failedObjects = Number(current.failedObjects) + Number(item.progress.live.failedObjects || 0)
+    if (item.progress.live.status === "retrying") current.retryingObjects = Number(current.retryingObjects) + Number(item.progress.live.queuedObjects || 0) + Number(item.progress.live.runningJobs || 0)
+    current.sourceBytes = Number(current.sourceBytes) + Number(item.progress.live.sourceBytes || 0)
+    const itemTime = Date.parse(String(item.progress.live.updatedAt || ""))
+    if (Number.isFinite(itemTime) && itemTime > Date.parse(String(current.updatedAt || ""))) current.updatedAt = item.progress.live.updatedAt
+    const status = String(item.progress.live.status || "completed")
+    if (["running", "retrying", "queued", "failed", "canceled"].includes(status)) current.status = status
+    buckets.set(key, current)
+  }
+  return Array.from(buckets.values()).map((bucket) => ({
+    ...bucket,
+    status: Number(bucket.retryingObjects) ? "retrying" : Number(bucket.runningObjects) ? "running" : Number(bucket.queuedObjects) ? "dispatching" : Number(bucket.failedObjects) ? "failed" : bucket.status === "canceled" ? "canceled" : "completed",
+  }))
+}
+
 async function readPool(id: string, pageIndex: number, pageSize: number, selectedGeneration: number) {
   const now = Date.now()
   let queueReadFailed = false
-  if (!queueSettingsCache || queueSettingsCache.expiresAt <= now) {
+  const lifecycle = await queryDb<{ status: string; execution_mode: string | null }>(`select status,options->>'executionMode' execution_mode from drive_migrations where id=$1 limit 1`, [id])
+  const terminalMigration = ["completed", "failed", "verification_failed", "canceled", "aborted"].includes(String(lifecycle.rows[0]?.status || "").toLowerCase())
+    && lifecycle.rows[0]?.execution_mode === "migration_workers"
+  if (!terminalMigration && (!queueSettingsCache || queueSettingsCache.expiresAt <= now)) {
     queueSettingsCache = { expiresAt: now + 30_000, value: await getMigrationWorkerSettings() }
   }
-  const queueSettings = queueSettingsCache.value
+  const queueSettings = terminalMigration
+    ? { queueDatabaseUrl: "", queueDatabaseSsl: true } as Awaited<ReturnType<typeof getMigrationWorkerSettings>>
+    : queueSettingsCache!.value
+  if (!queueSettings.queueDatabaseUrl) {
+    const migration = await queryDb<{ execution_mode: string | null }>(`select options->>'executionMode' execution_mode from drive_migrations where id=$1 limit 1`, [id])
+    if (migration.rows[0]?.execution_mode === "migration_workers") {
+      throw new Error("Migration queue database is not configured; worker-pool counts cannot be read authoritatively")
+    }
+  }
   if (queueSettings.queueDatabaseUrl) {
     try {
     const queueProjection = await withMigrationQueueDatabase(queueSettings.queueDatabaseUrl, async (db) => {
-      const meta = (await db.query(`select generation,status,seed_complete,updated_at from drive_migration_queue_meta
-        where migration_id=$1 and ($2::int=0 or generation=$2) order by generation desc limit 1`, [id, selectedGeneration])).rows[0]
-      if (!meta) return null
-      const generation = Number(meta.generation)
+      const liveProjection = await readMigrationQueueLiveProjectionFromClient(db, id, selectedGeneration)
+      if (!liveProjection) return null
+      const generation = liveProjection.generation
       const stats = (await db.query(`select count(*)::bigint total_jobs,
         count(*) filter(where status='pending')::bigint queued_jobs,
         count(*) filter(where status in('claimed','running'))::bigint running_jobs,
@@ -83,26 +166,29 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
         count(*) filter(where status='failed')::bigint failed_jobs,
         count(*) filter(where status='canceled')::bigint canceled_jobs,
         coalesce(sum(case when status='completed' then case when result->'totals'->>'transferred' ~ '^[0-9]+$' then (result->'totals'->>'transferred')::bigint else coalesce((select sum(case when x->>'transferred' ~ '^[0-9]+$' then (x->>'transferred')::bigint else 0 end) from jsonb_array_elements(case when jsonb_typeof(result->'items')='array' then result->'items' else '[]'::jsonb end) x),0) end when status in('claimed','running') then greatest(case when result->'totals'->>'transferred' ~ '^[0-9]+$' then (result->'totals'->>'transferred')::bigint else coalesce((select sum(case when x->>'transferred' ~ '^[0-9]+$' then (x->>'transferred')::bigint else 0 end) from jsonb_array_elements(case when jsonb_typeof(result->'items')='array' then result->'items' else '[]'::jsonb end) x),0) end,case when progress->'totals'->>'transferred' ~ '^[0-9]+$' then (progress->'totals'->>'transferred')::bigint when progress->>'transferred' ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end) else 0 end),0)::bigint transferred,
-        coalesce(sum(case when result->'items'->0->>'skipped' ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint when status in('claimed','running') and progress->>'skipped' ~ '^[0-9]+$' then (progress->>'skipped')::bigint else 0 end),0)::bigint skipped,
-        coalesce(sum(case when result->'items'->0->>'failed' ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint when status='failed' then 1 else 0 end),0)::bigint failed,
+        coalesce(sum(case when status='completed' and result->'totals'->>'skipped' ~ '^[0-9]+$' then (result->'totals'->>'skipped')::bigint when status='completed' then coalesce((select sum(case when x->>'skipped' ~ '^[0-9]+$' then (x->>'skipped')::bigint else 0 end) from jsonb_array_elements(case when jsonb_typeof(result->'items')='array' then result->'items' else '[]'::jsonb end) x),0) when status in('claimed','running') and progress->'totals'->>'skipped' ~ '^[0-9]+$' then (progress->'totals'->>'skipped')::bigint when status in('claimed','running') and progress->>'skipped' ~ '^[0-9]+$' then (progress->>'skipped')::bigint else 0 end),0)::bigint skipped,
+        coalesce(sum(case when status='failed' then greatest(1,case when result->'totals'->>'failed' ~ '^[0-9]+$' then (result->'totals'->>'failed')::bigint else 0 end,coalesce((select sum(case when x->>'failed' ~ '^[0-9]+$' then (x->>'failed')::bigint else 0 end) from jsonb_array_elements(case when jsonb_typeof(result->'items')='array' then result->'items' else '[]'::jsonb end) x),0)) when result->'totals'->>'failed' ~ '^[0-9]+$' then (result->'totals'->>'failed')::bigint else coalesce((select sum(case when x->>'failed' ~ '^[0-9]+$' then (x->>'failed')::bigint else 0 end) from jsonb_array_elements(case when jsonb_typeof(result->'items')='array' then result->'items' else '[]'::jsonb end) x),0) end),0)::bigint failed,
         coalesce(sum(case when status='completed' and result->'items'->0->>'transferred' ~ '^[0-9]+$' and (result->'items'->0->>'transferred')::bigint>0 and payload->'inventoryObjects'->0->>'size' ~ '^[0-9]+$' then (payload->'inventoryObjects'->0->>'size')::bigint else 0 end),0)::bigint completed_bytes,
         coalesce(sum(case when status in('claimed','running') and progress->'currentFile'->>'bytesTransferred' ~ '^[0-9]+$' then (progress->'currentFile'->>'bytesTransferred')::bigint else 0 end),0)::bigint in_progress_bytes,
-        coalesce((select sum(greatest(w.runtime_seconds,greatest(0,floor(extract(epoch from (
-          coalesce(nullif(w.metadata->>'retiredAt','')::timestamptz,
-            case when w.status='online' and w.last_heartbeat_at>now()-interval '90 seconds' then now()
-              when w.status='online' then w.last_heartbeat_at+interval '90 seconds' else w.last_heartbeat_at end)
-          - coalesce(nullif(w.metadata->>'workerStartedAt','')::timestamptz,w.last_heartbeat_at)))::bigint)))
-          from drive_migration_queue_workers w where w.migration_id=$1 and w.generation=$2),0)::bigint worker_runtime_seconds,
+        coalesce((
+          select sum(greatest(w.runtime_seconds,greatest(0,floor(extract(epoch from (
+            coalesce(nullif(w.metadata->>'retiredAt','')::timestamptz,
+              case when w.status='online' and w.last_heartbeat_at>now()-interval '90 seconds' then now()
+                when w.status='online' then w.last_heartbeat_at+interval '90 seconds' else w.last_heartbeat_at end)
+            - coalesce(nullif(w.metadata->>'workerStartedAt','')::timestamptz,w.last_heartbeat_at)
+          )))::bigint)))
+          from drive_migration_queue_workers w where w.migration_id=$1 and w.generation=$2
+        ),0)::bigint worker_runtime_seconds,
         max(updated_at) updated_at
         from drive_migration_queue_jobs where migration_id=$1 and generation=$2`, [id, generation])).rows[0]
-      const [page, recent, workers, bucketRows, active, generationRows] = await Promise.all([
+      const [page, recent, workers, active, generationRows] = await Promise.all([
         db.query(`select id,status,claimed_by,agent_id,summary,error,created_at,updated_at,last_heartbeat_at,completed_at,
           payload->'inventoryObjects'->0->>'key' object_key,
           case when payload->'inventoryObjects'->0->>'size' ~ '^[0-9]+$' then (payload->'inventoryObjects'->0->>'size')::bigint else 0 end object_size,
           payload->'items'->0->>'sourceBucket' source_bucket,payload->'items'->0->>'targetBucket' target_bucket,
-          case when result->'items'->0->>'transferred' ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint when progress->>'transferred' ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end transferred,
+          case when status='completed' and result->'items'->0->>'transferred' ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint when status in('claimed','running') and progress->>'transferred' ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end transferred,
           case when result->'items'->0->>'skipped' ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end skipped,
-          case when result->'items'->0->>'failed' ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end failed
+          case when status='failed' then greatest(1,case when result->'items'->0->>'failed' ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end) when result->'items'->0->>'failed' ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end failed
           from drive_migration_queue_jobs where migration_id=$1 and generation=$2 order by created_at desc,id desc limit $3 offset $4`, [id, generation, pageSize, pageIndex * pageSize]),
         db.query(`select id,status,payload->'job'->>'mode' mode,progress,result from drive_migration_queue_jobs where migration_id=$1 and generation=$2 order by updated_at desc,id desc limit 20`, [id, generation]),
         db.query(`with worker_totals as (
@@ -125,49 +211,7 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
             from drive_migration_queue_workers w left join worker_totals t using(worker_instance_id)
             where w.migration_id=$1 and w.generation=$2 and w.last_heartbeat_at>now()-interval '24 hours'
             order by (w.status='online' and w.last_heartbeat_at>now()-interval '90 seconds') desc,w.last_heartbeat_at desc limit 100`, [id, generation]),
-        db.query(`with item_rows as (
-            select distinct on (item->>'id') item->>'id' item_id,item->>'sourceBucket' source_bucket,item->>'targetBucket' target_bucket,
-              case when item->>'sourceObjects' ~ '^[0-9]+$' then (item->>'sourceObjects')::bigint else 0 end source_objects,
-              case when item->>'sourceBytes' ~ '^[0-9]+$' then (item->>'sourceBytes')::bigint else 0 end source_bytes
-            from drive_migration_queue_jobs q cross join lateral jsonb_array_elements(case when jsonb_typeof(q.payload->'items')='array' then q.payload->'items' else '[]'::jsonb end) item
-            where q.migration_id=$1 and q.generation=$2 and nullif(item->>'id','') is not null order by item->>'id',q.created_at
-          ), item_totals as (
-            select source_bucket,target_bucket,sum(source_objects)::bigint total_objects,sum(source_bytes)::bigint source_bytes from item_rows group by 1,2
-          ), job_item_rows as (
-            select q.id,q.status,q.updated_at,item->>'sourceBucket' source_bucket,item->>'targetBucket' target_bucket,item->>'id' item_id,
-              q.progress->>'currentItemId' current_item_id,
-              case when q.progress->>'transferred' ~ '^[0-9]+$' then (q.progress->>'transferred')::bigint else 0 end current_transferred,
-              case when q.progress->>'skipped' ~ '^[0-9]+$' then (q.progress->>'skipped')::bigint else 0 end current_skipped,
-              coalesce(res.transferred,0)::bigint result_transferred,coalesce(res.failed,0)::bigint result_failed,coalesce(res.skipped,0)::bigint result_skipped,
-              coalesce(live.transferred,0)::bigint live_transferred,coalesce(live.failed,0)::bigint live_failed,coalesce(live.skipped,0)::bigint live_skipped
-            from drive_migration_queue_jobs q
-            cross join lateral jsonb_array_elements(case when jsonb_typeof(q.payload->'items')='array' then q.payload->'items' else '[]'::jsonb end) item
-            left join lateral (select sum(case when x->>'transferred' ~ '^[0-9]+$' then (x->>'transferred')::bigint else 0 end)::bigint transferred,
-                sum(case when x->>'failed' ~ '^[0-9]+$' then (x->>'failed')::bigint else 0 end)::bigint failed,
-                sum(case when x->>'skipped' ~ '^[0-9]+$' then (x->>'skipped')::bigint else 0 end)::bigint skipped
-              from jsonb_array_elements(case when jsonb_typeof(q.result->'items')='array' then q.result->'items' else '[]'::jsonb end) x where x->>'itemId'=item->>'id') res on true
-            left join lateral (select sum(case when x->>'transferred' ~ '^[0-9]+$' then (x->>'transferred')::bigint else 0 end)::bigint transferred,
-                sum(case when x->>'failed' ~ '^[0-9]+$' then (x->>'failed')::bigint else 0 end)::bigint failed,
-                sum(case when x->>'skipped' ~ '^[0-9]+$' then (x->>'skipped')::bigint else 0 end)::bigint skipped
-              from jsonb_array_elements(case when jsonb_typeof(q.progress->'itemProgress')='array' then q.progress->'itemProgress' else '[]'::jsonb end) x where x->>'itemId'=item->>'id') live on true
-            where q.migration_id=$1 and q.generation=$2 and nullif(item->>'id','') is not null
-          ), job_totals as (
-            select source_bucket,target_bucket,count(*) filter(where status='pending')::bigint queued_objects,
-              count(*) filter(where status in('claimed','running'))::bigint running_jobs,
-              coalesce(sum(case when status='completed' then result_transferred else greatest(result_transferred,live_transferred,
-                case when current_item_id=item_id then current_transferred else 0 end) end),0)::bigint transferred_objects,
-              coalesce(sum(case when status='completed' then result_failed else greatest(result_failed,live_failed) end),0)::bigint failed_objects,
-              coalesce(sum(case when status='completed' then result_skipped else greatest(result_skipped,live_skipped,
-                case when current_item_id=item_id then current_skipped else 0 end) end),0)::bigint skipped_objects,
-              max(updated_at) updated_at
-            from job_item_rows group by source_bucket,target_bucket
-          ) select coalesce(i.source_bucket,j.source_bucket) source_bucket,coalesce(i.target_bucket,j.target_bucket) target_bucket,
-              coalesce(i.total_objects,0)::bigint total_objects,coalesce(j.queued_objects,0)::bigint queued_objects,
-              coalesce(j.running_jobs,0)::bigint running_objects,coalesce(j.transferred_objects,0)::bigint transferred_objects,
-              coalesce(j.failed_objects,0)::bigint failed_objects,coalesce(j.skipped_objects,0)::bigint skipped_objects,
-              coalesce(i.source_bytes,0)::bigint source_bytes,j.updated_at
-            from item_totals i full outer join job_totals j using(source_bucket,target_bucket)
-            order by coalesce(i.source_bucket,j.source_bucket),coalesce(i.target_bucket,j.target_bucket)`, [id, generation]),
+
         db.query(`select id,claimed_by,last_heartbeat_at,progress,payload->'job'->>'mode' mode from drive_migration_queue_jobs where migration_id=$1 and generation=$2 and status in('claimed','running') and claimed_by is not null and last_heartbeat_at>now()-interval '90 seconds' and jsonb_typeof(progress->'currentFile')='object' and progress->'currentFile'->>'key' is not null order by updated_at desc limit 100`, [id, generation]),
         db.query(`select m.generation,m.status,m.seed_complete,m.created_at,m.updated_at,
             coalesce(j.total_jobs,0)::bigint total_jobs,coalesce(j.queued_jobs,0)::bigint queued_jobs,
@@ -189,12 +233,12 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
             from drive_migration_queue_workers where migration_id=m.migration_id and generation=m.generation) w on true
           where m.migration_id=$1 order by m.generation desc limit 100`, [id]),
       ])
-      const total = Number(stats.rows[0]?.total_jobs || 0)
+      const total = liveProjection.stats.totalJobs
       const onlineWorkers = workers.rows.filter((row) => row.status === "online" && Date.now() - Date.parse(row.last_heartbeat_at) < 90_000).length
-      const migrationStatus = String(meta.status || "").toLowerCase()
-      const buckets = bucketRows.rows.map((row, index) => ({ id: `${row.source_bucket || ""}:${row.target_bucket || ""}:${index}`, sourceBucket: row.source_bucket || "", targetBucket: row.target_bucket || "", status: Number(row.running_objects) ? "running" : Number(row.queued_objects) ? "dispatching" : Number(row.failed_objects) ? "failed" : Number(row.canceled_jobs) && !Number(row.completed_jobs) ? "canceled" : "completed", totalObjects: Number(row.total_objects), queuedObjects: Number(row.queued_objects), runningObjects: Number(row.running_objects), transferredObjects: Number(row.transferred_objects), skippedObjects: Number(row.skipped_objects), failedObjects: Number(row.failed_objects), sourceBytes: Number(row.source_bytes), updatedAt: row.updated_at }))
-      const latestQueueUpdate = stats.rows[0]?.updated_at ? Date.parse(stats.rows[0].updated_at) : 0
-      const latestMetaUpdate = meta.updated_at ? Date.parse(meta.updated_at) : 0
+      const queueStatus = String(liveProjection.queueStatus || "").toLowerCase()
+      const buckets = projectQueueBuckets(liveProjection)
+      const latestQueueUpdate = liveProjection.updatedAt ? Date.parse(liveProjection.updatedAt) : 0
+      const latestMetaUpdate = latestQueueUpdate
       const updatedAt = new Date(Math.max(latestQueueUpdate, latestMetaUpdate) || Date.now()).toISOString()
       const queueAttempts = generationRows.rows.map((row) => {
         const generationStatus = String(row.status || "").toLowerCase()
@@ -203,9 +247,37 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
         const generationRemaining = Number(row.remaining_jobs || 0)
         const failed = ["failed", "verification_failed", "canceled", "cancelled", "aborted"].includes(generationStatus)
         const complete = generationStatus === "completed"
-        const poolStatus = failed ? "failed" : complete ? "completed" : generationOnline > 0 || generationRunning > 0 ? "running" : row.seed_complete && generationRemaining > 0 ? "dispatching" : "processing"
+        const generationFailedJobs = Number(row.failed_jobs || 0)
+        const generationCompletedJobs = Number(row.completed_jobs || 0)
+        const poolStatus = generationFailedJobs > 0 && generationRemaining === 0
+          ? "failed"
+          : Number(row.canceled_jobs || 0) > 0 && generationRemaining === 0
+            ? "canceled"
+            : complete || (generationRemaining === 0 && generationFailedJobs === 0 && generationCompletedJobs > 0)
+              ? "completed"
+              : failed ? "failed" : generationOnline > 0 || generationRunning > 0 ? "running" : row.seed_complete && generationRemaining > 0 ? "dispatching" : "processing"
         return { generation: Number(row.generation), status: poolStatus, workerCount: Number(row.worker_count || 0), runningWorkers: generationOnline, onlineWorkers: generationOnline, totalJobs: Number(row.total_jobs || 0), queuedJobs: Number(row.queued_jobs || 0), runningJobs: generationRunning, remainingJobs: generationRemaining, completedJobs: Number(row.completed_jobs || 0), failedJobs: Number(row.failed_jobs || 0), canceledJobs: Number(row.canceled_jobs || 0), createdAt: row.created_at, updatedAt: row.updated_at }
       })
+      if (!queueAttempts.some((attempt) => Number(attempt.generation) === generation) && liveProjection.stats.totalJobs > 0) {
+        const failed = liveProjection.stats.failedJobs
+        const remaining = liveProjection.stats.remainingJobs
+        queueAttempts.push({
+          generation,
+          status: failed > 0 && remaining === 0 ? "failed" : remaining > 0 ? "dispatching" : "completed",
+          workerCount: 0,
+          runningWorkers: onlineWorkers,
+          onlineWorkers,
+          totalJobs: liveProjection.stats.totalJobs,
+          queuedJobs: liveProjection.stats.queuedJobs,
+          runningJobs: liveProjection.stats.runningJobs,
+          remainingJobs: remaining,
+          completedJobs: liveProjection.stats.completedJobs,
+          failedJobs: failed,
+          canceledJobs: liveProjection.stats.canceledJobs,
+          createdAt: liveProjection.updatedAt,
+          updatedAt: liveProjection.updatedAt,
+        })
+      }
       const jobPage = page.rows.map((row) => ({ id: row.id, status: row.status, claimedByAgentId: row.agent_id || row.claimed_by, summary: row.summary, error: row.error, createdAt: row.created_at, updatedAt: row.updated_at, lastHeartbeatAt: row.last_heartbeat_at, completedAt: row.completed_at, objectKey: row.object_key || "", objectSize: Number(row.object_size || 0), sourceBucket: row.source_bucket || "", targetBucket: row.target_bucket || "", transferred: Number(row.transferred || 0), skipped: Number(row.skipped || 0), failed: Number(row.failed || 0) }))
       const workerRuns: Array<Record<string, unknown>> = workers.rows.map((row) => {
         const online = row.status === "online" && Date.now() - Date.parse(row.last_heartbeat_at) < 90_000
@@ -220,12 +292,49 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
       for (const dispatched of dispatchedWorkers) {
         if (!queueWorkerIds.has(dispatched.instanceId)) workerRuns.push(dispatched)
       }
-      return { snapshot: { migrationId: id, workerGeneration: generation, totalJobs: total, queuedJobs: Number(stats.rows[0]?.queued_jobs || 0), runningJobs: Number(stats.rows[0]?.running_jobs || 0), remainingJobs: Number(stats.rows[0]?.remaining_jobs || 0), completedJobs: Number(stats.rows[0]?.completed_jobs || 0), failedJobs: Number(stats.rows[0]?.failed_jobs || 0), canceledJobs: Number(stats.rows[0]?.canceled_jobs || 0), totalObjects: buckets.reduce((sum, bucket) => sum + bucket.totalObjects, 0), transferred: Number(stats.rows[0]?.transferred || 0), inProgressFiles: active.rowCount || 0, completedBytes: Number(stats.rows[0]?.completed_bytes || 0), inProgressBytes: Number(stats.rows[0]?.in_progress_bytes || 0), workerRuntimeSeconds: Number(stats.rows[0]?.worker_runtime_seconds || 0), skipped: Number(stats.rows[0]?.skipped || 0), failed: Number(stats.rows[0]?.failed || 0), onlineWorkers, activeTransfers: active.rowCount || 0, buckets, updatedAt, sampledAt: new Date().toISOString() }, snapshotUpdatedAt: updatedAt, jobs: recent.rows, liveFiles: active.rows.map((row) => ({ ...(row.progress?.currentFile || {}), jobId: row.id, workerId: row.claimed_by, lastHeartbeatAt: row.last_heartbeat_at, operation: row.mode })), jobPage, jobPagination: { pageIndex, pageSize, pageCount: Math.max(1, Math.ceil(total / pageSize)), total }, attempts: queueAttempts, workerRuns, selectedGeneration: generation, migrationStatus: meta.status, dataSource: "queue_database" }
+      return { snapshot: { migrationId: id, workerGeneration: generation, totalJobs: liveProjection.stats.totalJobs, queuedJobs: liveProjection.stats.queuedJobs, runningJobs: liveProjection.stats.runningJobs, remainingJobs: liveProjection.stats.remainingJobs, completedJobs: liveProjection.stats.completedJobs, failedJobs: liveProjection.stats.failedJobs, canceledJobs: liveProjection.stats.canceledJobs, totalObjects: buckets.reduce((sum, bucket) => sum + Number(bucket.totalObjects || 0), 0), transferred: liveProjection.stats.transferred, inProgressFiles: active.rowCount || 0, completedBytes: Number(stats?.completed_bytes || 0), inProgressBytes: Number(stats?.in_progress_bytes || 0), workerRuntimeSeconds: Number(stats?.worker_runtime_seconds || 0), skipped: liveProjection.stats.skipped, failed: liveProjection.stats.failed, onlineWorkers, activeTransfers: active.rowCount || 0, buckets, updatedAt, sampledAt: new Date().toISOString() }, snapshotUpdatedAt: updatedAt, jobs: recent.rows, liveFiles: active.rows.map((row) => ({ ...(row.progress?.currentFile || {}), jobId: row.id, workerId: row.claimed_by, lastHeartbeatAt: row.last_heartbeat_at, operation: row.mode })), jobPage, jobPagination: { pageIndex, pageSize, pageCount: Math.max(1, Math.ceil(total / pageSize)), total }, attempts: queueAttempts, workerRuns, selectedGeneration: generation, queueStatus, dataSource: "queue_database" }
     }, queueSettings.queueDatabaseSsl)
-    if (queueProjection) return queueProjection
+    if (queueProjection) {
+      const bucketVerification = await queryDb<{ source_bucket: string; target_bucket: string; verification_status: string | null; failed_objects: string | number }>(`
+        select i.source_bucket,i.target_bucket,
+          case when bool_or(v.status='failed') then 'failed'
+            when count(v.id)=count(*) and bool_and(v.status='completed') then 'completed'
+            when bool_or(v.status='running') then 'running'
+            when bool_or(v.status='pending') then 'pending'
+            else null end verification_status,
+          coalesce(sum(v.missing_objects+v.mismatched_objects+case when coalesce(m.options->>'verifyStrictDestination','false')='true' then v.extra_objects else 0 end),0)::bigint failed_objects
+        from drive_migration_items i
+        join drive_migrations m on m.id=i.migration_id
+        left join drive_migration_verification_state v on v.migration_item_id=i.id and v.migration_id=i.migration_id and v.generation=$2
+        where i.migration_id=$1
+        group by i.source_bucket,i.target_bucket`, [id, queueProjection.selectedGeneration])
+      const verificationByBucket = new Map(bucketVerification.rows.map((row) => [`${row.source_bucket}\u0000${row.target_bucket}`, { status: String(row.verification_status || "").toLowerCase(), failed: Number(row.failed_objects || 0) }]))
+      const buckets = Array.isArray(queueProjection.snapshot.buckets) ? queueProjection.snapshot.buckets as Array<Record<string, unknown>> : []
+      for (const bucket of buckets) {
+        const verification = verificationByBucket.get(`${String(bucket.sourceBucket || "")}\u0000${String(bucket.targetBucket || "")}`)
+        const verificationFailures = verification?.failed || 0
+        bucket.failedObjects = Number(bucket.failedObjects || 0) + verificationFailures
+        const transferComplete = bucket.remainingJobs !== undefined
+          ? Number(bucket.remainingJobs || 0) === 0 && Number(bucket.failedJobs || 0) === 0 && Number(bucket.canceledJobs || 0) === 0
+          : Number(bucket.queuedObjects || 0) === 0
+            && Number(bucket.runningObjects || 0) === 0
+            && Number(bucket.failedObjects || 0) === 0
+            && Number(bucket.transferredObjects || 0) + Number(bucket.alreadyPresentObjects || 0) + Number(bucket.skippedObjects || 0) >= Number(bucket.totalObjects || 0)
+        if (verificationFailures > 0) bucket.status = "failed"
+        else if (verification?.status === "failed") bucket.status = "verification_failed"
+        else if (transferComplete && verification?.status === "completed") bucket.status = "completed"
+        else if (transferComplete && verification?.status === "running") bucket.status = "verifying"
+        else if (transferComplete && ["", "pending"].includes(verification?.status || "")) bucket.status = "awaiting_verification"
+      }
+      queueProjection.snapshot.buckets = buckets
+      queueProjection.snapshot.failed = buckets.reduce((sum, bucket) => sum + Number(bucket.failedObjects || 0), 0)
+      return queueProjection
+    }
+    if (queueSettings.queueDatabaseUrl) throw new Error("Migration queue counts are not available in the queue database yet")
     } catch (error) {
       queueReadFailed = true
       console.error("Migration worker-pool queue database projection failed", error instanceof Error ? error.message : String(error))
+      if (queueSettings.queueDatabaseUrl) throw new Error("Queue counts are temporarily unavailable from the migration queue database")
       // Fall back to the saved primary-database projection while the queue DB is unavailable.
     }
   }
@@ -278,11 +387,11 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
       select count(*)::bigint total_jobs,
         count(*) filter(where status='pending')::bigint queued_jobs,
         count(*) filter(where status in('claimed','running'))::bigint running_jobs,
-        count(*) filter(where status in('pending','claimed','running') or (status='failed' and case when result->>'retryCount' ~ '^[0-9]+$' then (result->>'retryCount')::int else 0 end<3))::bigint remaining_jobs,
+        count(*) filter(where status in('pending','claimed','running'))::bigint remaining_jobs,
         count(*) filter(where status='completed')::bigint completed_jobs,
         count(*) filter(where status='failed')::bigint failed_jobs,
         coalesce(sum(case when status='completed' then case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end when status in('claimed','running') then greatest(case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end,case when (progress->>'transferred') ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end) else 0 end),0)::bigint transferred_objects,
-        coalesce(sum(case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint when status='failed' and jsonb_typeof(result->'items')<>'array' then 1 else 0 end),0)::bigint failed_objects,
+        coalesce(sum(case when status='failed' then greatest(1,case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end) when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end),0)::bigint failed_objects,
         coalesce(sum(case when (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end),0)::bigint skipped_objects,
         count(*) filter(where status='canceled')::bigint canceled_jobs
       from public.drive_repair_jobs
@@ -438,7 +547,7 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
           select count(*)::bigint total_jobs,
             count(*) filter(where status='pending')::bigint queued_jobs,
             count(*) filter(where status in('claimed','running'))::bigint running_jobs,
-            count(*) filter(where status in('pending','claimed','running') or (status='failed' and case when result->>'retryCount' ~ '^[0-9]+$' then (result->>'retryCount')::int else 0 end<3))::bigint remaining_jobs,
+            count(*) filter(where status in('pending','claimed','running'))::bigint remaining_jobs,
             count(*) filter(where status='completed')::bigint completed_jobs,
             count(*) filter(where status='failed')::bigint failed_jobs,
             count(*) filter(where status='canceled')::bigint canceled_jobs,
@@ -520,8 +629,8 @@ async function readPool(id: string, pageIndex: number, pageSize: number, selecte
           count(*) filter(where status='canceled')::bigint canceled_jobs,
           coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$'
             then greatest(0,(result->'items'->0->>'transferred')::bigint-coalesce(nullif(result->'items'->0->>'skipped','')::bigint,0)) else 0 end),0)::bigint transferred_objects,
-          coalesce(sum(case when (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end),0)::bigint skipped_objects,
-          coalesce(sum(case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end),0)::bigint failed_objects,
+          coalesce(sum(case when status='completed' and (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end),0)::bigint skipped_objects,
+          coalesce(sum(case when status='failed' then greatest(1,case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end) when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end),0)::bigint failed_objects,
           coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$'
             and (result->'items'->0->>'transferred')::bigint>0 then case when payload->'inventoryObjects'->0->>'size' ~ '^[0-9]+$' then (payload->'inventoryObjects'->0->>'size')::bigint else 0 end else 0 end),0)::bigint transferred_bytes,
           coalesce(sum(case when payload->'inventoryObjects'->0->>'size' ~ '^[0-9]+$' then (payload->'inventoryObjects'->0->>'size')::bigint else 0 end),0)::bigint source_bytes,
@@ -661,6 +770,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     const pageSize = Math.max(10, Math.min(100, Math.floor(Number(url.searchParams.get("pageSize") || 25) || 25)))
     const selectedGeneration = Math.max(0, Math.floor(Number(url.searchParams.get("generation") || 0) || 0))
     const saved = await cachedPool(id, pageIndex, pageSize, selectedGeneration)
+    const backendWorkerStatus = await getBackendWorkerStatus(id, saved.selectedGeneration)
     const jobId = url.searchParams.get("jobId")
     let selectedJob: Record<string, unknown> | null = null
     if (jobId && /^[0-9a-f-]{36}$/i.test(jobId)) {
@@ -678,7 +788,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
         if (row) selectedJob = { id: row.id, migrationId: row.migration_id, status: row.status, mode: row.mode, claimedByAgentId: row.claimed_by_agent_id, payload: row.payload || {}, progress: row.progress || {}, result: row.result || {}, summary: row.summary, error: row.error, createdAt: row.created_at, updatedAt: row.updated_at, lastHeartbeatAt: row.last_heartbeat_at, completedAt: row.completed_at }
       }
     }
-    return NextResponse.json({ ...saved, ...(jobId ? { job: selectedJob } : {}), source: "database" }, { headers: { "Cache-Control": "no-store, max-age=0" } })
+    return NextResponse.json({ ...saved, ...backendWorkerStatus, ...(jobId ? { job: selectedJob } : {}), source: "database" }, { headers: { "Cache-Control": "no-store, max-age=0" } })
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : String(error) },

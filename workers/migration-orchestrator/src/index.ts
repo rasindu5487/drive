@@ -1,12 +1,13 @@
 import { Client } from "pg"
 import { syncWorkerRepository } from "../../../src/lib/github-worker-sync"
+import { readMigrationQueueLiveProjectionFromClient } from "../../../src/lib/migration-queue-projection"
 
 type DispatchMessage = { intentId: string } | { control: "cycle" }
-type Env = { POSTGRES_URL?: string; HYPERDRIVE?: { connectionString: string }; MIGRATION_ORCHESTRATOR_SECRET?: string; PANEL_URL?: string; DISABLE_POSTGRES_SSL?: string; GITHUB_WORKER_SOURCE_REPO?: string; GITHUB_DISPATCH_QUEUE: Queue<DispatchMessage> }
+type Env = { POSTGRES_URL?: string; HYPERDRIVE?: { connectionString: string }; MIGRATION_ORCHESTRATOR_SECRET?: string; PANEL_URL?: string; DISABLE_POSTGRES_SSL?: string; GITHUB_WORKER_SOURCE_REPO?: string; GITHUB_BACKEND_WORKER_SOURCE_REPO?: string; GITHUB_DISPATCH_QUEUE: Queue<DispatchMessage> }
 // Database rows are dynamically shaped by the PostgreSQL queries below.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Row = Record<string, any>
-const BUILD = 36
+const BUILD = 47
 const MIN_QUEUE_BATCH_SIZE = 500
 const DEFAULT_QUEUE_BATCH_SIZE = 2_000
 const MAX_QUEUE_BATCH_SIZE = 4_000
@@ -16,6 +17,19 @@ const TRANSIENT_SCAN_SQL_PATTERN = "(connection terminated unexpectedly|connecti
 let authCache: { value: string[]; expiresAt: number } | null = null
 let adaptiveQueueBatchSize = DEFAULT_QUEUE_BATCH_SIZE
 let schemaReady: Promise<void> | null = null
+const workerRepositorySyncs = new Map<string, ReturnType<typeof syncWorkerRepository>>()
+
+function syncWorkerRepositoryOnce(input: Parameters<typeof syncWorkerRepository>[0]) {
+  const key = [input.workerKind || "migration", input.owner, input.repo, input.workflow, input.sourceRepo || "", input.activateActions ? "activate" : ""].join("/")
+  const existing = workerRepositorySyncs.get(key)
+  if (existing) return existing
+  const pending = syncWorkerRepository(input)
+  workerRepositorySyncs.set(key, pending)
+  void pending.finally(() => {
+    if (workerRepositorySyncs.get(key) === pending) workerRepositorySyncs.delete(key)
+  }).catch(() => undefined)
+  return pending
+}
 
 function tuneQueueBatchSize(elapsedMs: number, succeeded: boolean) {
   if (!succeeded) adaptiveQueueBatchSize = Math.max(MIN_QUEUE_BATCH_SIZE, Math.floor(adaptiveQueueBatchSize / 2))
@@ -138,9 +152,18 @@ async function selectMigration(db: Client): Promise<Row | null> {
         )
       ) or (
         (m.status in('canceled','completed','aborted') or (m.status in('failed','verification_failed') and coalesce(m.options->>'executionMode','')='migration_workers'))
-        and exists(select 1 from drive_agent_runs r where r.run_type='github_dispatch' and r.status in('pending','running') and (
+        and (m.options->>'queueCleanupPending'='true' or exists(select 1 from drive_agent_runs r where r.run_type='github_dispatch' and r.status in('pending','running') and (
           r.payload->>'migrationId'=m.id::text or exists(select 1 from drive_repair_jobs j where j.id::text=r.job_reference and j.migration_id=m.id)
-        ))
+        )))
+      ) or (
+        m.status='completed' and exists(
+          select 1 from drive_migration_items i
+          join drive_migration_verification_state v on v.migration_item_id=i.id and v.migration_id=i.migration_id
+          where i.migration_id=m.id and i.slurper_status='completed' and v.status='completed'
+            and v.missing_objects=0 and v.mismatched_objects=0
+            and (v.extra_objects=0 or (m.options->>'verifyStrictDestination') is distinct from 'true')
+            and coalesce(i.progress->'orchestratorSettings'->>'status','') not in('synced','failed')
+        )
       )
     ) and coalesce(m.options->>'executionMode','super_slurper') in ('migration_workers','super_slurper')
     order by coalesce(m.last_synced_at,m.created_at),m.created_at limit 1`, [TRANSIENT_SCAN_SQL_PATTERN])
@@ -211,8 +234,22 @@ async function refreshSuperSlurperProgress(db: Client, migration: Row) {
       return
     }
     const values = slurperProgressValues(response)
-    const status = normalizeSlurperStatus(values.status)
+    let status = normalizeSlurperStatus(values.status)
     const previous = item.progress?.slurperCumulative || item.progress?.slurperNormalized || {}
+    let completionCandidate: Row | null = null
+    let completionRecovered = false
+    // Super Slurper can leave a job in `running` after its progress counters
+    // have stopped at the full object count. Require five minutes of identical
+    // complete counters, then let File Scanner independently verify the bucket.
+    if (status === "running" && values.objects !== null && values.objects > 0 && values.transferred >= values.objects && values.failed === 0) {
+      const prior = item.progress?.slurperCompletionCandidate
+      const sameCounts = Number(prior?.objects) === values.objects && Number(prior?.transferred) === values.transferred
+      completionCandidate = sameCounts && typeof prior?.since === "string"
+        ? prior
+        : { objects: values.objects, transferred: values.transferred, since: new Date().toISOString() }
+      completionRecovered = Boolean(completionCandidate) && Date.now() - Date.parse(String(completionCandidate?.since)) >= 5 * 60_000
+      if (completionRecovered) status = "completed"
+    }
     const baseline = nonNegative(item.progress?.rerunBaselineTransferred) ?? 0
     const transferred = baseline + values.transferred
     const cumulative = Math.max(nonNegative(previous.transferredObjects) ?? 0, transferred)
@@ -251,18 +288,22 @@ async function refreshSuperSlurperProgress(db: Client, migration: Row) {
             (case when jsonb_typeof(progress->'events')='array' then progress->'events' else '[]'::jsonb end)
               || case when progress->>'slurperEventStatus' is distinct from $2 then
                 jsonb_build_array(jsonb_build_object('at',now(),'stage',case when $2='completed' then 'super_slurper_transfer' else 'super_slurper_'||$2 end,'status',$2,
-                  'message',case $2 when 'running' then 'Super Slurper is transferring this bucket'
+                  'message',case when $8::boolean then 'Super Slurper stayed running after all objects were accounted; independent verification is starting' else case $2 when 'running' then 'Super Slurper is transferring this bucket'
                     when 'verifying' then 'Super Slurper finished; File Scanner verification started'
                     when 'completed' then 'Super Slurper transfer completed; File Scanner verification pending'
                     when 'failed' then 'Super Slurper bucket job failed'
                     when 'aborted' then 'Super Slurper bucket job was aborted'
-                    else 'Super Slurper status changed to '||$2 end))
+                    else 'Super Slurper status changed to '||$2 end end))
                 else '[]'::jsonb end,true),
           '{slurperEventStatus}',to_jsonb($2::text),true),
         last_progress_at=now(),updated_at=now()
       where id=$1 and coalesce(slurper_status,'') not in('completed','failed','aborted','verification_failed')
         and exists(select 1 from drive_migrations m where m.id=$7 and m.status in('running','verifying'))
-    `, [item.id, status, objects, JSON.stringify(normalized), JSON.stringify({ ...normalized, status: liveStatus }), JSON.stringify(live), migration.id])
+    `, [item.id, status, objects, JSON.stringify(normalized), JSON.stringify({ ...normalized, status: liveStatus }), JSON.stringify(live), migration.id, completionRecovered])
+    await db.query(`update drive_migration_items set progress=jsonb_set(
+      jsonb_set(coalesce(progress,'{}'::jsonb),'{slurperCompletionCandidate}',$2::jsonb,true),
+      '{slurperCompletionRecovery}',$3::jsonb,true),updated_at=now() where id=$1`, [item.id,
+      JSON.stringify(completionCandidate), JSON.stringify(completionRecovered ? { status: "verified_by_file_scanner_pending", observedAt: new Date().toISOString(), providerStatus: values.status, objects: values.objects, transferred: values.transferred } : null)])
     refreshed += 1
   })
   await db.query("begin")
@@ -437,13 +478,18 @@ async function ensureShards(db: Client, migration: Row) {
   // Mirror scanner counters on every cycle, not only at completion, so live
   // object/byte totals advance while inventory and queueing run concurrently.
   await db.query(`
-    update drive_migration_items i set source_objects=s.objects,source_bytes=s.bytes,last_progress_at=now(),updated_at=now(),
+    update drive_migration_items i set source_objects=s.objects,source_bytes=s.bytes,
+      slurper_status=case when s.status='completed' then
+        case when i.progress->'migrationQueue'->>'materializationStatus'='completed' then 'queued' else 'running' end
+        else 'scanning' end,
+      last_progress_at=now(),updated_at=now(),
       progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{migrationInventory}',coalesce(i.progress->'migrationInventory','{}'::jsonb)||jsonb_build_object('status',s.status,'objects',s.objects,'bytes',s.bytes,'completedAt',s.completed_at))
     from drive_bucket_scans s where i.migration_id=$1 and s.id=(i.progress->'migrationInventory'->>'sourceScanId')::uuid
   `, [migration.id])
   let created = 0
   let queueItem: Row | undefined
   let queueScan: Row | undefined
+  let selectedRetryKeys: string[] | null = null
   // Wait for a stable, complete inventory before walking it by key. Scanner
   // writes can arrive out of key order, so advancing this cursor during a
   // running scan can permanently skip an object inserted behind lastKey.
@@ -453,19 +499,25 @@ async function ensureShards(db: Client, migration: Row) {
     if (!scanId) continue
     const scan = scansByItem.get(candidate.id) || {}
     if (scan.status !== "completed") continue
-    if (Number(queueState.generation) === generation && queueState.status === "completed") {
+    const retryKeysMap = opts(migration).workerRetryObjectKeysByItem && typeof opts(migration).workerRetryObjectKeysByItem === "object"
+      ? opts(migration).workerRetryObjectKeysByItem as Row : {}
+    selectedRetryKeys = opts(migration).workerRetryFailedObjectsOnly === true && Array.isArray(retryKeysMap[candidate.id])
+      ? retryKeysMap[candidate.id] as string[] : null
+    if (Number(queueState.generation) === generation && String(queueState.materializationStatus || queueState.status) === "completed") {
       const coverage = await db.query(`select count(*)::int missing_count
         from drive_bucket_scan_objects o where o.scan_id=$4 and not o.is_dir_marker
+          and ($5::text[] is null or o.key=any($5::text[]))
           and not exists(select 1 from drive_repair_jobs j
             where j.migration_id=$1 and j.mode='migration'
               and j.work_key=format('migration:%s:generation:%s:inventory:%s:%s',$1::uuid,$2::int,$3::uuid,encode(convert_to(o.key,'UTF8'),'hex'))
               and j.payload->'itemIds' @> jsonb_build_array($3::text)
               and exists(select 1 from jsonb_array_elements(coalesce(j.payload->'inventoryObjects','[]'::jsonb)) inv where inv->>'key'=o.key))`,
-      [migration.id, generation, candidate.id, scanId])
+      [migration.id, generation, candidate.id, scanId, selectedRetryKeys])
       if (Number(coverage.rows[0]?.missing_count || 0) === 0) continue
       const attempts = Number(queueState.integrityRepairAttempts || 0)
       candidate.progress = { ...(candidate.progress || {}), migrationQueue: {
-        ...queueState, generation, status: "materializing", lastKey: "", materializedObjects: 0,
+        ...queueState, generation, status: queueState.totalJobs != null ? queueState.status : "materializing",
+        materializationStatus: "materializing", lastKey: "", materializedObjects: 0,
         totalObjects: Number(scan.objects || candidate.source_objects || 0),
         integrityRepairAttempts: attempts + 1, integrityRepairMissing: Number(coverage.rows[0]?.missing_count || 0),
         updatedAt: new Date().toISOString(),
@@ -486,7 +538,7 @@ async function ensureShards(db: Client, migration: Row) {
       const materialized = await db.query(`
         with page as materialized (
           select key,size,etag from drive_bucket_scan_objects
-          where scan_id=$1 and not is_dir_marker and key>$2
+          where scan_id=$1 and not is_dir_marker and key>$2 and ($6::text[] is null or key=any($6::text[]))
           order by key limit ${adaptiveQueueBatchSize}
         ), inserted as (
         insert into drive_repair_jobs(id,migration_id,status,mode,work_key,payload,progress,result,created_at,updated_at)
@@ -501,7 +553,7 @@ async function ensureShards(db: Client, migration: Row) {
         select (select count(*)::int from page) page_count,
           (select key from page order by key desc limit 1) next_key,
           (select count(*)::int from inserted) created
-      `, [queueScan?.id, lastKey, migration.id, generation, queueItem.id])
+      `, [queueScan?.id, lastKey, migration.id, generation, queueItem.id, selectedRetryKeys])
       const pageCount = Number(materialized.rows[0]?.page_count || 0)
       created += Number(materialized.rows[0]?.created || 0)
       tuneQueueBatchSize(Date.now() - queueStartedAt, true)
@@ -509,12 +561,13 @@ async function ensureShards(db: Client, migration: Row) {
       if (queueScan?.status === "completed" && pageCount === 0) {
         const coverage = await db.query(`select count(*)::int missing_count
           from drive_bucket_scan_objects o where o.scan_id=$4 and not o.is_dir_marker
+            and ($5::text[] is null or o.key=any($5::text[]))
             and not exists(select 1 from drive_repair_jobs j
               where j.migration_id=$1 and j.mode='migration'
                 and j.work_key=format('migration:%s:generation:%s:inventory:%s:%s',$1::uuid,$2::int,$3::uuid,encode(convert_to(o.key,'UTF8'),'hex'))
                 and j.payload->'itemIds' @> jsonb_build_array($3::text)
                 and exists(select 1 from jsonb_array_elements(coalesce(j.payload->'inventoryObjects','[]'::jsonb)) inv where inv->>'key'=o.key))`,
-        [migration.id, generation, queueItem.id, queueScan.id])
+        [migration.id, generation, queueItem.id, queueScan.id, selectedRetryKeys])
         missingCount = Number(coverage.rows[0]?.missing_count || 0)
       }
       const priorQueue = queueItem.progress?.migrationQueue || {}
@@ -533,7 +586,10 @@ async function ensureShards(db: Client, migration: Row) {
       const priorMaterialized = Number(queueItem.progress?.migrationQueue?.generation) === generation
         ? Number(queueItem.progress?.migrationQueue?.materializedObjects || 0)
         : 0
-      await db.query(`update drive_migration_items set progress=jsonb_set(coalesce(progress,'{}'::jsonb),'{migrationQueue}',$2::jsonb),updated_at=now() where id=$1`, [queueItem.id, JSON.stringify({ generation, status: completed ? "completed" : "materializing", lastKey: nextKey, materializedObjects: retryCoverage ? 0 : priorMaterialized + pageCount, totalObjects: Number(queueItem.source_objects || queueScan?.objects || 0), integrityRepairAttempts: integrityAttempts + (retryCoverage ? 1 : 0), integrityRepairMissing: retryCoverage ? missingCount : 0, updatedAt: new Date().toISOString() })])
+      const previousQueueStatus = queueItem.progress?.migrationQueue?.totalJobs != null
+        ? queueItem.progress.migrationQueue.status
+        : completed ? "completed" : "materializing"
+      await db.query(`update drive_migration_items set slurper_status=case when $3 then 'queued' else 'running' end,progress=jsonb_set(coalesce(progress,'{}'::jsonb),'{migrationQueue}',$2::jsonb),last_progress_at=now(),updated_at=now() where id=$1`, [queueItem.id, JSON.stringify({ ...priorQueue, generation, status: previousQueueStatus, materializationStatus: completed ? "completed" : "materializing", lastKey: nextKey, materializedObjects: retryCoverage ? 0 : priorMaterialized + pageCount, totalObjects: Number(queueItem.source_objects || queueScan?.objects || 0), integrityRepairAttempts: integrityAttempts + (retryCoverage ? 1 : 0), integrityRepairMissing: retryCoverage ? missingCount : 0, updatedAt: new Date().toISOString() }), completed])
       await db.query("commit")
     } catch (error) {
       tuneQueueBatchSize(Number.MAX_SAFE_INTEGER, false)
@@ -553,7 +609,7 @@ async function ensureShards(db: Client, migration: Row) {
     const inventory = await db.query(`select coalesce(sum(source_objects),0)::bigint objects from drive_migration_items where migration_id=$1`, [migration.id])
     const objects = Number(inventory.rows[0]?.objects || 0)
     if (objects > 0) {
-      const message = `File Scanner found ${objects} source object(s), but this worker-pool generation created no durable migration jobs. Retry to rebuild the queue.`
+      const message = `Backend Worker found ${objects} source object(s), but this worker-pool generation created no durable migration jobs. Retry to rebuild the queue.`
       await db.query(`update drive_migration_items set slurper_status='precheck_failed',progress=coalesce(progress,'{}'::jsonb)||jsonb_build_object('stage','queue_materialization_failed','lastError',$2::text),last_progress_at=now(),updated_at=now() where migration_id=$1 and coalesce(slurper_status,'')<>'worker_bucket_create_failed'`, [migration.id, message])
       await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message=$2,last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id, message])
       return { generation, shardCount, created, inventoryPending: 0, queuePending: 0, terminalFailure: true, targetBuckets }
@@ -565,6 +621,95 @@ async function ensureShards(db: Client, migration: Row) {
 
 async function refreshMigrationSnapshot(db: Client, migrationId: string) {
   const generation = Math.max(1, Number((await db.query(`select coalesce(nullif(options->>'workerGeneration','')::int,1) generation from drive_migrations where id=$1`, [migrationId])).rows[0]?.generation || 1))
+  const configuration = await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)
+  const settings = configuration.rows[0]?.value || {}
+  const queueUrl = String(settings.queueDatabaseUrl || "").trim()
+  if (queueUrl) {
+    const parsedQueueUrl = new URL(queueUrl)
+    const sslMode = parsedQueueUrl.searchParams.get("sslmode")
+    parsedQueueUrl.searchParams.delete("sslmode")
+    const queue = new Client({
+      connectionString: parsedQueueUrl.toString(),
+      ssl: settings.queueDatabaseSsl === false || sslMode === "disable" ? false : { rejectUnauthorized: false },
+      connectionTimeoutMillis: 8_000,
+      keepAlive: true,
+      application_name: "drive-migration-queue-projection",
+    })
+    let projection
+    try {
+      await queue.connect()
+      projection = await readMigrationQueueLiveProjectionFromClient(queue, migrationId, generation)
+    } finally {
+      await queue.end().catch(() => undefined)
+    }
+    if (projection && projection.generation === generation && projection.seedComplete) {
+      const stats = projection.stats
+      const buckets = projection.items.map((item) => {
+        const live = item.progress.live
+        const transferComplete = live.remainingJobs === 0 && live.failedJobs === 0 && live.canceledJobs === 0
+        const terminalFailed = live.remainingJobs === 0 && (live.failedJobs > 0 || live.canceledJobs > 0)
+        const bucketStatus = transferComplete ? "verifying" : terminalFailed ? "failed" : live.runningJobs > 0 ? "running" : "queued"
+        const liveStatus = transferComplete ? "awaiting_verification" : terminalFailed ? "failed" : live.runningJobs > 0 ? "running" : "queued"
+        return {
+          id: item.id,
+          sourceBucket: item.sourceBucket,
+          targetBucket: item.targetBucket,
+          slurperStatus: bucketStatus,
+          migrationQueue: {
+            generation,
+            status: transferComplete ? "completed" : terminalFailed ? "failed" : "running",
+            materializationStatus: "completed",
+            totalJobs: live.totalJobs,
+            completedJobs: live.completedJobs,
+            failedJobs: live.failedJobs,
+            canceledJobs: live.canceledJobs,
+            remainingJobs: live.remainingJobs,
+            updatedAt: projection.updatedAt,
+          },
+          live: { ...live, status: liveStatus, workerStage: "migration", awaitingVerification: transferComplete, updatedAt: projection.updatedAt },
+        }
+      })
+      const snapshotBuckets = buckets.map((item) => ({
+        id: item.id,
+        sourceBucket: item.sourceBucket,
+        targetBucket: item.targetBucket,
+        status: item.live.status,
+        totalObjects: item.live.totalObjects,
+        queuedObjects: item.live.queuedObjects,
+        transferredObjects: item.live.transferredObjects,
+        alreadyPresentObjects: item.live.alreadyPresentObjects,
+        copiedObjects: Math.max(0, item.live.transferredObjects - item.live.alreadyPresentObjects),
+        skippedObjects: item.live.skippedObjects,
+        failedObjects: item.live.failedObjects,
+        sourceBytes: item.live.sourceBytes,
+        updatedAt: projection.updatedAt,
+      }))
+      const onlineWorkers = projection.workerRuns.filter((worker) => worker.online).length
+      const activeTransfers = projection.workerRuns.filter((worker) => worker.online && worker.jobId).length
+      const snapshot = {
+        migrationId,
+        workerGeneration: generation,
+        ...stats,
+        onlineWorkers,
+        activeTransfers,
+        inProgressFiles: activeTransfers,
+        totalObjects: snapshotBuckets.reduce((sum, item) => sum + item.totalObjects, 0),
+        alreadyPresentObjects: snapshotBuckets.reduce((sum, item) => sum + item.alreadyPresentObjects, 0),
+        copiedObjects: snapshotBuckets.reduce((sum, item) => sum + item.copiedObjects, 0),
+        buckets: snapshotBuckets,
+        updatedAt: projection.updatedAt,
+      }
+      await db.query(`insert into drive_migration_worker_live_state(migration_id,snapshot,updated_at) values($1,$2::jsonb,now())
+        on conflict(migration_id) do update set snapshot=excluded.snapshot,updated_at=now()`, [migrationId, JSON.stringify(snapshot)])
+      await db.query(`update drive_migration_items i set slurper_status=x.slurper_status,
+        progress=jsonb_set(jsonb_set(coalesce(i.progress,'{}'::jsonb),'{migrationQueue}',coalesce(i.progress->'migrationQueue','{}'::jsonb)||x.migration_queue,true),
+          '{live}',coalesce(i.progress->'live','{}'::jsonb)||x.live,true),last_progress_at=now(),updated_at=now()
+        from jsonb_to_recordset($2::jsonb) as x(id uuid,slurper_status text,migration_queue jsonb,live jsonb)
+        where i.id=x.id and i.migration_id=$1 and coalesce(i.slurper_status,'') not in('completed','verification_failed')`,
+      [migrationId, JSON.stringify(buckets.map((item) => ({ id: item.id, slurper_status: item.slurperStatus, migration_queue: item.migrationQueue, live: item.live })))])
+      return { snapshot: { ...snapshot, workerGeneration: generation }, workerGeneration: generation }
+    }
+  }
   const [workerResult, aggregateResult, itemsResult] = await Promise.all([
     db.query(`select
       count(*) filter(where r.status='running' and a.status='online' and a.last_heartbeat_at>now()-interval '90 seconds')::bigint online_workers,
@@ -574,7 +719,7 @@ async function refreshMigrationSnapshot(db: Client, migrationId: string) {
       left join drive_repair_jobs j on j.id::text=r.job_reference
       where r.run_type='github_dispatch' and r.payload->>'migrationId'=$1
         and greatest(1,coalesce(nullif(r.payload->>'workerGeneration','')::int,1))=$2`, [migrationId, generation]),
-    db.query(`select count(*)::bigint total_jobs,count(*) filter(where status='pending')::bigint queued_jobs,count(*) filter(where status in('claimed','running'))::bigint running_jobs,count(*) filter(where status in('pending','claimed','running') or (status='failed' and case when result->>'retryCount' ~ '^[0-9]+$' then (result->>'retryCount')::int else 0 end<3))::bigint remaining_jobs,count(*) filter(where status='completed')::bigint completed_jobs,count(*) filter(where status='failed')::bigint failed_jobs,count(*) filter(where status='canceled')::bigint canceled_jobs,coalesce(sum(case when (result->'items'->0->>'alreadyPresent') ~ '^[0-9]+$' then (result->'items'->0->>'alreadyPresent')::bigint else greatest(case when (result->'items'->0->>'alreadyPresent') ~ '^[0-9]+$' then (result->'items'->0->>'alreadyPresent')::bigint else 0 end,case when (progress->>'alreadyPresent') ~ '^[0-9]+$' then (progress->>'alreadyPresent')::bigint else 0 end) end),0)::bigint already_present_objects,coalesce(sum(case when status='completed' then case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end else greatest(case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end,case when (progress->>'transferred') ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end) end),0)::bigint transferred_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$' then ((result->'items'->0->>'transferred')::bigint>0)::int else (greatest(case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end,case when (progress->>'transferred') ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end)>0)::int end),0)::bigint copied_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else greatest(case when (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end,case when (progress->>'skipped') ~ '^[0-9]+$' then (progress->>'skipped')::bigint else 0 end) end),0)::bigint skipped_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else greatest(case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end,case when (progress->>'failed') ~ '^[0-9]+$' then (progress->>'failed')::bigint else 0 end) end),0)::bigint failed_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$' and (result->'items'->0->>'transferred')::bigint>0 then coalesce(nullif(payload->'inventoryObjects'->0->>'size','')::bigint,0) else 0 end),0)::bigint completed_bytes from drive_repair_jobs where migration_id=$1 and mode='migration' and work_key like $2`, [migrationId, `migration:${migrationId}:generation:${generation}:inventory:%`]),
+    db.query(`select count(*)::bigint total_jobs,count(*) filter(where status='pending')::bigint queued_jobs,count(*) filter(where status in('claimed','running'))::bigint running_jobs,count(*) filter(where status in('pending','claimed','running') or (status='failed' and case when result->>'retryCount' ~ '^[0-9]+$' then (result->>'retryCount')::int else 0 end<2))::bigint remaining_jobs,count(*) filter(where status='completed')::bigint completed_jobs,count(*) filter(where status='failed')::bigint failed_jobs,count(*) filter(where status='canceled')::bigint canceled_jobs,coalesce(sum(case when status='completed' then case when (result->'items'->0->>'alreadyPresent') ~ '^[0-9]+$' then (result->'items'->0->>'alreadyPresent')::bigint else 0 end when status in('claimed','running') then greatest(case when (result->'items'->0->>'alreadyPresent') ~ '^[0-9]+$' then (result->'items'->0->>'alreadyPresent')::bigint else 0 end,case when (progress->>'alreadyPresent') ~ '^[0-9]+$' then (progress->>'alreadyPresent')::bigint else 0 end) else 0 end),0)::bigint already_present_objects,coalesce(sum(case when status='completed' then case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end when status in('claimed','running') then greatest(case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end,case when (progress->>'transferred') ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end) else 0 end),0)::bigint transferred_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$' then ((result->'items'->0->>'transferred')::bigint>0)::int when status in('claimed','running') then (greatest(case when (result->'items'->0->>'transferred') ~ '^[0-9]+$' then (result->'items'->0->>'transferred')::bigint else 0 end,case when (progress->>'transferred') ~ '^[0-9]+$' then (progress->>'transferred')::bigint else 0 end)>0)::int else 0 end),0)::bigint copied_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'skipped') ~ '^[0-9]+$' then (result->'items'->0->>'skipped')::bigint else 0 end),0)::bigint skipped_objects,coalesce(sum(case when status='failed' then greatest(1,case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end,case when (progress->>'failed') ~ '^[0-9]+$' then (progress->>'failed')::bigint else 0 end) when status='completed' and (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint when status in('claimed','running') then greatest(case when (result->'items'->0->>'failed') ~ '^[0-9]+$' then (result->'items'->0->>'failed')::bigint else 0 end,case when (progress->>'failed') ~ '^[0-9]+$' then (progress->>'failed')::bigint else 0 end) else 0 end),0)::bigint failed_objects,coalesce(sum(case when status='completed' and (result->'items'->0->>'transferred') ~ '^[0-9]+$' and (result->'items'->0->>'transferred')::bigint>0 then coalesce(nullif(payload->'inventoryObjects'->0->>'size','')::bigint,0) else 0 end),0)::bigint completed_bytes from drive_repair_jobs where migration_id=$1 and mode='migration' and work_key like $2`, [migrationId, `migration:${migrationId}:generation:${generation}:inventory:%`]),
     db.query(`select id,source_bucket,target_bucket,source_objects,source_bytes,slurper_status,progress,updated_at from drive_migration_items where migration_id=$1 order by created_at`, [migrationId]),
   ])
   const workers = workerResult.rows[0] || {}
@@ -614,7 +759,7 @@ async function sha256Hex(value: string) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")
 }
-async function githubWorkerSecretsAreCurrent(orchestration: Row, workerSettings: Row) {
+async function githubWorkerDispatchConfigurationIsCurrent(orchestration: Row, workerSettings: Row) {
   if (String(workerSettings.secretSyncStatus || "") !== "ready") return false
   if (String(workerSettings.synchronizedServerUrl || "").replace(/\/+$/, "") !== String(orchestration.orchestratorUrl || "").replace(/\/+$/, "")) return false
   const sharedSecret = String(workerSettings.sharedSecret || "")
@@ -625,9 +770,87 @@ async function recoverJobs(db: Client, migrationId: string, generation: number, 
   const result = await db.query(`
     update drive_repair_jobs set status='pending',claimed_by_agent_id=null,claim_token=null,claimed_at=null,started_at=null,last_heartbeat_at=null,error=null,
       summary='Recovered by Migration Orchestrator',result=jsonb_set(coalesce(result,'{}'::jsonb),'{retryCount}',to_jsonb(coalesce((result->>'retryCount')::int,0)+1)),updated_at=now()
-    where migration_id=$1 and work_key like $2 and work_key like $3 and ((status='failed' and coalesce((result->>'retryCount')::int,0)<3) or (status in('claimed','running') and coalesce(last_heartbeat_at,started_at,claimed_at,updated_at)<now()-interval '3 minutes'))
+    where migration_id=$1 and work_key like $2 and work_key like $3 and ((status='failed' and coalesce((result->>'retryCount')::int,0)<2) or (status in('claimed','running') and coalesce(last_heartbeat_at,started_at,claimed_at,updated_at)<now()-interval '3 minutes'))
   `, [migrationId, `migration:${migrationId}:generation:${generation}:inventory:%`, `%`])
   return result.rowCount || 0
+}
+async function recoverQueueFailedJobs(db: Client, migrationId: string, generation: number) {
+  const settings = (await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)).rows[0]?.value || {}
+  const queueUrl = String(settings.queueDatabaseUrl || "").trim()
+  if (!queueUrl) return { configured: false, retried: 0, activeWorkerInstances: [] as string[] }
+  const parsed = new URL(queueUrl)
+  const sslMode = parsed.searchParams.get("sslmode")
+  parsed.searchParams.delete("sslmode")
+  const queue = new Client({
+    connectionString: parsed.toString(),
+    ssl: ["disable"].includes(sslMode || "") || ["localhost", "127.0.0.1"].includes(parsed.hostname) ? false : { rejectUnauthorized: false },
+    connectionTimeoutMillis: 8_000,
+    keepAlive: true,
+    application_name: "drive-migration-orchestrator-retry",
+  })
+  await queue.connect()
+  let retries: Array<{ id: string; retry_count: number; progress: Row; result: Row; summary: string }> = []
+  let terminalFailure = false
+  let failedItems: Array<{ item_id: string; failed_jobs: number }> = []
+  let activeWorkerInstances: string[] = []
+  try {
+    await queue.query("begin")
+    try {
+      const result = await queue.query(`with retryable as materialized (
+          select id,progress,result,error,
+            case when result->>'retryCount' ~ '^[0-9]+$' then (result->>'retryCount')::int else 0 end retry_count
+          from drive_migration_queue_jobs
+          where migration_id=$1 and generation=$2 and status='failed'
+          order by updated_at,id for update skip locked
+        ), recovered as (
+          update drive_migration_queue_jobs q set status='pending',progress='{}'::jsonb,
+            result=coalesce(r.result,'{}'::jsonb)||jsonb_build_object('retryCount',r.retry_count+1,
+              'lastRetryError',left(coalesce(q.error,''),2000)),
+            summary=format('Retrying failed object (retry %s of 2)',r.retry_count+1),error=null,
+            claimed_by=null,agent_id=null,claim_token=null,lease_expires_at=null,last_heartbeat_at=null,
+            completed_at=null,updated_at=now()
+          from retryable r
+          where q.id=r.id and r.retry_count<2
+          returning q.id,(q.result->>'retryCount')::int retry_count,q.progress,q.result,q.summary
+        ) select * from recovered`, [migrationId, generation])
+      retries = result.rows
+      const counts = (await queue.query(`select m.seed_complete,
+          count(*) filter(where q.status in('pending','claimed','running'))::int remaining_jobs,
+          count(*) filter(where q.status='failed')::int failed_jobs
+        from drive_migration_queue_meta m left join drive_migration_queue_jobs q
+          on q.migration_id=m.migration_id and q.generation=m.generation
+        where m.migration_id=$1 and m.generation=$2 group by m.seed_complete`, [migrationId, generation])).rows[0]
+      terminalFailure = counts?.seed_complete === true && Number(counts.remaining_jobs || 0) === 0 && Number(counts.failed_jobs || 0) > 0
+      const buckets = await queue.query(`select item->>'id' item_id,count(*) filter(where q.status='failed')::int failed_jobs,
+          count(*) filter(where q.status in('pending','claimed','running'))::int remaining_jobs
+        from drive_migration_queue_jobs q
+        cross join lateral jsonb_array_elements(case when jsonb_typeof(q.payload->'items')='array' then q.payload->'items' else '[]'::jsonb end) item
+        where q.migration_id=$1 and q.generation=$2 and nullif(item->>'id','') is not null
+        group by item->>'id'`, [migrationId, generation])
+      failedItems = buckets.rows.filter((row) => Number(row.failed_jobs || 0) > 0 && Number(row.remaining_jobs || 0) === 0)
+      const workers = await queue.query(`select worker_instance_id from drive_migration_queue_workers
+        where migration_id=$1 and generation=$2 and status='online' and last_heartbeat_at>now()-interval '90 seconds'`, [migrationId, generation])
+      activeWorkerInstances = workers.rows.map((row) => String(row.worker_instance_id))
+      await queue.query("commit")
+    } catch (error) { await queue.query("rollback").catch(() => undefined); throw error }
+  } finally { await queue.end().catch(() => undefined) }
+  if (retries.length) {
+    await db.query(`update drive_repair_jobs j set status='pending',claimed_by_agent_id=null,claim_token=null,claimed_at=null,started_at=null,
+        last_heartbeat_at=null,completed_at=null,error=null,summary=x.summary,progress=x.progress,result=x.result,updated_at=now()
+      from jsonb_to_recordset($2::jsonb) as x(id uuid,retry_count int,progress jsonb,result jsonb,summary text)
+      where j.id=x.id and j.migration_id=$1 and j.mode='migration'`, [migrationId, JSON.stringify(retries)])
+  }
+  for (const item of failedItems) {
+    await db.query(`update drive_migration_items set slurper_status='failed',last_progress_at=now(),updated_at=now(),
+        progress=jsonb_set(jsonb_set(coalesce(progress,'{}'::jsonb),'{stage}','"worker_pool_failed"'::jsonb),'{live}',
+          coalesce(progress->'live','{}'::jsonb)||jsonb_build_object('status','failed','failedObjects',$2,'updatedAt',now()))
+      where id=$1 and migration_id=$3 and coalesce(slurper_status,'')<>'completed'`, [item.item_id, item.failed_jobs, migrationId])
+  }
+  if (terminalFailure) {
+    await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message='Migration worker retries exhausted; failed queue jobs remain',last_synced_at=now(),updated_at=now()
+      where id=$1 and status in('running','verifying')`, [migrationId])
+  }
+  return { configured: true, retried: retries.length, terminalFailure, failedBuckets: failedItems.length, activeWorkerInstances }
 }
 async function refreshWorkerItemProgress(db: Client, migration: Row, generation: number, affectedItemIds?: string[]) {
   await db.query(`
@@ -653,10 +876,10 @@ async function refreshWorkerItemProgress(db: Client, migration: Row, generation:
         count(j.id) filter(where j.status='pending')::bigint queued_objects,
         count(j.id) filter(where j.status='completed')::bigint completed_objects,
         count(j.id) filter(where j.status in('claimed','running'))::bigint active_objects,
-        coalesce(sum(case when j.status='completed' then j.result_transferred else greatest(j.result_transferred,j.progress_transferred) end),0)::bigint transferred_objects,
-        coalesce(sum(case when j.status='completed' and j.result_already_present_valid then j.result_already_present else greatest(j.result_already_present,j.progress_already_present) end),0)::bigint already_present_objects,
-        coalesce(sum(case when j.status='completed' and j.result_skipped_valid then j.result_skipped else greatest(j.result_skipped,j.progress_skipped) end),0)::bigint skipped_objects,
-        coalesce(sum(case when j.status='completed' and j.result_failed_valid then j.result_failed else greatest(j.result_failed,j.progress_failed) end),0)::bigint failed_objects,
+        coalesce(sum(case when j.status='completed' then j.result_transferred when j.status in('claimed','running') then greatest(j.result_transferred,j.progress_transferred) else 0 end),0)::bigint transferred_objects,
+        coalesce(sum(case when j.status='completed' and j.result_already_present_valid then j.result_already_present when j.status in('claimed','running') then greatest(j.result_already_present,j.progress_already_present) else 0 end),0)::bigint already_present_objects,
+        coalesce(sum(case when j.status='completed' and j.result_skipped_valid then j.result_skipped when j.status in('claimed','running') then greatest(j.result_skipped,j.progress_skipped) else 0 end),0)::bigint skipped_objects,
+        coalesce(sum(case when j.status='failed' then greatest(1,j.result_failed,j.progress_failed) when j.status='completed' and j.result_failed_valid then j.result_failed when j.status in('claimed','running') then greatest(j.result_failed,j.progress_failed) else 0 end),0)::bigint failed_objects,
         coalesce(sum(case when j.status='completed' and j.result_transferred>0 then 1 when j.status in('claimed','running') and greatest(j.result_transferred,j.progress_transferred)>0 then 1 else 0 end),0)::bigint copied_objects,
         coalesce(sum(j.inventory_size) filter(where j.status='completed' and j.result_transferred>0),0)::bigint completed_bytes
       from drive_migration_items i0
@@ -761,14 +984,14 @@ async function recordItemStageEvents(db: Client, migration: Row, generation: num
       where i.migration_id=$1
     ), pending as (
       select *,case status
-        when 'scanning' then 'File Scanner is listing source objects and creating the durable queue'
+        when 'scanning' then 'Backend Worker is listing source objects and creating the durable queue'
         when 'queued' then 'Source inventory is queued for migration workers'
         when 'running' then format('Migration workers are transferring files (%s/%s completed)',transferred,total)
-        when 'verifying' then 'Transfer completed; File Scanner verification started'
-        when 'completed' then 'File Scanner verification passed; bucket migration completed'
+        when 'verifying' then 'Transfer completed; Backend Worker verification started'
+        when 'completed' then 'Backend Worker verification passed; bucket migration completed'
         when 'verification_failed' then coalesce(
-          'File Scanner verification failed: '||nullif(verification_error,''),
-          format('File Scanner verification found %s missing, %s mismatched, %s extra objects',
+          'Backend Worker verification failed: '||nullif(verification_error,''),
+          format('Backend Worker verification found %s missing, %s mismatched, %s extra objects',
             coalesce(missing_objects,0),coalesce(mismatched_objects,0),coalesce(extra_objects,0)))
         when 'failed' then coalesce(nullif(verification_error,''),'Bucket migration failed')
         else 'Bucket state changed to '||status end message
@@ -809,7 +1032,7 @@ async function recordItemStageEvents(db: Client, migration: Row, generation: num
     from changed c where i.id=c.id
   `, [migration.id])
 }
-async function ensureBucketVerification(db: Client, migration: Row, generation: number) {
+async function ensureBucketVerification(db: Client, migration: Row, generation: number, directQueueMode = false) {
   // Each bucket may verify after its own inventory and transfers finish.
   // Other buckets can keep copying; overall completion still waits for all.
   await db.query("begin")
@@ -817,10 +1040,20 @@ async function ensureBucketVerification(db: Client, migration: Row, generation: 
     const ready = await db.query(`
       select i.id,coalesce(i.progress->'migrationInventory'->>'status','')='completed'
         and coalesce(i.progress->'migrationQueue'->>'status','')='completed'
-        and not exists(select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $2
-          and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed') ready
+        and case when $3::boolean then
+          i.progress->'migrationQueue'->>'totalJobs' ~ '^[0-9]+$'
+          and i.progress->'migrationQueue'->>'completedJobs' ~ '^[0-9]+$'
+          and i.progress->'migrationQueue'->>'remainingJobs' ~ '^[0-9]+$'
+          and i.progress->'migrationQueue'->>'failedJobs' ~ '^[0-9]+$'
+          and (i.progress->'migrationQueue'->>'totalJobs')::bigint=(i.progress->'migrationQueue'->>'completedJobs')::bigint
+          and (i.progress->'migrationQueue'->>'remainingJobs')::bigint=0
+          and (i.progress->'migrationQueue'->>'failedJobs')::bigint=0
+          and coalesce(i.progress->'migrationQueue'->>'canceledJobs','0')='0'
+          and ((i.progress->'migrationQueue'->>'totalJobs')::bigint>0 or coalesce(i.source_objects,0)=0)
+        else not exists(select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $2
+          and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed') end as ready
       from drive_migration_items i where i.migration_id=$1
-    `, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`])
+    `, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`, directQueueMode])
     const readyIds = ready.rows.filter((row) => row.ready === true).map((row) => row.id)
     const blockedIds = ready.rows.filter((row) => row.ready !== true).map((row) => row.id)
     if (blockedIds.length > 0) {
@@ -829,7 +1062,7 @@ async function ensureBucketVerification(db: Client, migration: Row, generation: 
         await db.query(`update drive_migration_verification_state set status='blocked',lease_owner=null,lease_expires_at=null,updated_at=now() where migration_id=$1 and generation=$2 and migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
         await db.query(`delete from drive_bucket_verify_diffs d using drive_migration_verification_state v where d.migration_item_id=v.migration_item_id and v.migration_id=$1 and v.generation=$2 and v.migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
         await db.query(`delete from drive_bucket_scan_objects o using drive_migration_verification_state v,drive_migration_items i where i.id=v.migration_item_id and o.scan_id in(v.source_scan_id,v.destination_scan_id) and o.scan_id is distinct from nullif(i.progress->'migrationInventory'->>'sourceScanId','')::uuid and v.migration_id=$1 and v.generation=$2 and v.migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
-        await db.query(`update drive_bucket_scans s set status='completed',lease_owner=null,lease_expires_at=null,completed_at=coalesce(completed_at,now()),updated_at=now() from drive_migration_verification_state v join drive_migration_items i on i.id=v.migration_item_id where s.id in(v.source_scan_id,v.destination_scan_id) and s.id is distinct from nullif(i.progress->'migrationInventory'->>'sourceScanId','')::uuid and v.migration_id=$1 and v.generation=$2 and v.migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
+        await db.query(`update drive_bucket_scans s set status='completed',lease_owner=null,lease_expires_at=null,completed_at=coalesce(s.completed_at,now()),updated_at=now() from drive_migration_verification_state v join drive_migration_items i on i.id=v.migration_item_id where s.id in(v.source_scan_id,v.destination_scan_id) and s.id is distinct from nullif(i.progress->'migrationInventory'->>'sourceScanId','')::uuid and v.migration_id=$1 and v.generation=$2 and v.migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
         await db.query(`update drive_migration_verification_state set status='blocked',phase='source',source_scan_id=null,destination_scan_id=null,source_cursor=null,destination_cursor=null,source_objects=0,source_bytes=0,destination_objects=0,destination_bytes=0,missing_objects=0,mismatched_objects=0,extra_objects=0,lease_owner=null,lease_expires_at=null,completed_at=null,attempt_count=0,last_error=null,updated_at=now() where migration_id=$1 and generation=$2 and migration_item_id=any($3::uuid[])`, [migration.id, generation, blockedIds])
       }
     }
@@ -841,7 +1074,17 @@ async function ensureBucketVerification(db: Client, migration: Row, generation: 
     where i.migration_id=$1
       and i.progress->'migrationQueue'->>'status'='completed'
       and i.progress->'migrationInventory'->>'status'='completed'
-      and not exists (select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $3 and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed')
+      and case when $4::boolean then
+        i.progress->'migrationQueue'->>'totalJobs' ~ '^[0-9]+$'
+        and i.progress->'migrationQueue'->>'completedJobs' ~ '^[0-9]+$'
+        and i.progress->'migrationQueue'->>'remainingJobs' ~ '^[0-9]+$'
+        and i.progress->'migrationQueue'->>'failedJobs' ~ '^[0-9]+$'
+        and (i.progress->'migrationQueue'->>'totalJobs')::bigint=(i.progress->'migrationQueue'->>'completedJobs')::bigint
+        and (i.progress->'migrationQueue'->>'remainingJobs')::bigint=0
+        and (i.progress->'migrationQueue'->>'failedJobs')::bigint=0
+        and coalesce(i.progress->'migrationQueue'->>'canceledJobs','0')='0'
+        and ((i.progress->'migrationQueue'->>'totalJobs')::bigint>0 or coalesce(i.source_objects,0)=0)
+      else not exists (select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $3 and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed') end
       and not exists (select 1 from drive_migration_verification_state v where v.migration_item_id=i.id and v.generation=$2)
     on conflict (migration_item_id) do update set
       migration_id=excluded.migration_id,generation=excluded.generation,source_scan_id=excluded.source_scan_id,
@@ -850,7 +1093,7 @@ async function ensureBucketVerification(db: Client, migration: Row, generation: 
       missing_objects=0,mismatched_objects=0,extra_objects=0,attempt_count=0,attempt_generation=null,
       last_error=null,lease_owner=null,lease_expires_at=null,completed_at=null,updated_at=now()
     where drive_migration_verification_state.generation<>excluded.generation
-    `, [migration.id, generation, `migration:${migration.id}:generation:${generation}:inventory:%`])
+    `, [migration.id, generation, `migration:${migration.id}:generation:${generation}:inventory:%`, directQueueMode])
     await db.query(`
     update drive_migration_items i set slurper_status='verifying',last_progress_at=now(),updated_at=now(),
       progress=jsonb_set(
@@ -929,11 +1172,24 @@ async function finalizeVerifiedBuckets(db: Client, migration: Row, generation: n
 async function finalizeShards(db: Client, migration: Row, generation: number, shardCount: number) {
   const currentGeneration = await db.query(`select 1 from drive_migrations where id=$1 and status in('running','verifying') and greatest(1,coalesce(nullif(options->>'workerGeneration','')::int,1))=$2 limit 1`, [migration.id, generation])
   if (!currentGeneration.rowCount) return { complete: false, superseded: true, jobs: {} }
-  const counts = await db.query(`select status,count(*)::int count from drive_repair_jobs where migration_id=$1 and work_key like $2 group by status`, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`])
-  const jobs = Object.fromEntries(counts.rows.map((row) => [row.status, Number(row.count)]))
-  if ((jobs.completed || 0) !== shardCount) {
-    const terminal = (jobs.completed || 0) + (jobs.failed || 0) + (jobs.canceled || 0)
-    if (terminal === shardCount && ((jobs.failed || 0) > 0 || (jobs.canceled || 0) > 0)) {
+  const queueProjection = await db.query(`select snapshot from drive_migration_worker_live_state where migration_id=$1 limit 1`, [migration.id])
+  const projection = queueProjection.rows[0]?.snapshot
+  const directQueue = projection && Number(projection.workerGeneration) === generation && Number(projection.totalJobs) > 0
+  let jobs: Row
+  if (directQueue) {
+    jobs = { completed: Number(projection.completedJobs || 0), failed: Number(projection.failedJobs || 0), canceled: Number(projection.canceledJobs || 0), remaining: Number(projection.remainingJobs || 0), total: Number(projection.totalJobs || 0) }
+  } else {
+    const counts = await db.query(`select status,count(*)::int count from drive_repair_jobs where migration_id=$1 and work_key like $2 group by status`, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`])
+    jobs = Object.fromEntries(counts.rows.map((row) => [row.status, Number(row.count)]))
+  }
+  const allCompleted = directQueue
+    ? jobs.remaining === 0 && jobs.completed === jobs.total
+    : jobs.completed === shardCount
+  if (!allCompleted) {
+    const terminal = directQueue
+      ? jobs.remaining === 0
+      : (Number(jobs.completed || 0) + Number(jobs.failed || 0) + Number(jobs.canceled || 0)) === shardCount
+    if (terminal && (Number(jobs.failed || 0) > 0 || Number(jobs.canceled || 0) > 0)) {
       await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message='Migration worker retries exhausted',last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id])
       return { complete: false, terminalFailure: true, jobs }
     }
@@ -946,7 +1202,7 @@ async function finalizeShards(db: Client, migration: Row, generation: number, sh
     await db.query(`update drive_migration_items i set slurper_status='verifying',last_progress_at=now(),updated_at=now(),progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{stage}','"awaiting_independent_verification"'::jsonb)
       where i.migration_id=$1 and coalesce(i.slurper_status,'')<>'worker_bucket_create_failed'
         and not exists(select 1 from drive_migration_verification_state v where v.migration_item_id=i.id and v.generation=$2 and v.status='completed')`, [migration.id, generation])
-    await db.query(`update drive_migrations set status='verifying',sync_status='running',sync_message='File Scanner verification pending',last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id])
+    await db.query(`update drive_migrations set status='verifying',sync_status='running',sync_message='Backend Worker verification pending',last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id])
     await db.query(`
     insert into drive_migration_verification_state(migration_item_id,migration_id,generation,status,phase)
     select id,migration_id,$2,'pending','source' from drive_migration_items where migration_id=$1
@@ -1197,10 +1453,10 @@ async function syncNextBucketSettings(db: Client, migration: Row) {
   const pending = await db.query(`select i.* from drive_migration_items i
     join drive_migration_verification_state v on v.migration_item_id=i.id and v.migration_id=i.migration_id
     where i.migration_id=$1 and i.slurper_status='completed' and v.status='completed'
-      and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying'))
+      and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying','completed'))
       and v.missing_objects=0 and v.mismatched_objects=0
       and (v.extra_objects=0 or $2=false)
-      and coalesce(i.progress->'orchestratorSettings'->>'status','')<>'synced'
+      and coalesce(i.progress->'orchestratorSettings'->>'status','') not in('synced','failed')
     order by i.created_at limit 1`, [migration.id, opts(migration).verifyStrictDestination === true])
   const item = pending.rows[0]
   if (!item) return { settings: "synced" }
@@ -1209,7 +1465,7 @@ async function syncNextBucketSettings(db: Client, migration: Row) {
   if (!source || !target) throw new Error("Source or target account is missing")
   const attempts = integer(item.progress?.orchestratorSettings?.attempts, 0, 0, 100)
   const sourcePath = `/r2/buckets/${encodeURIComponent(item.source_bucket)}`; const targetPath = `/r2/buckets/${encodeURIComponent(item.target_bucket)}`
-  await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying'))`, [item.id, JSON.stringify({ status: "syncing", attempts: attempts + 1, startedAt: new Date().toISOString() })])
+  await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying','completed'))`, [item.id, JSON.stringify({ status: "syncing", attempts: attempts + 1, startedAt: new Date().toISOString() })])
   try {
     const [cors, domain] = await Promise.all([
       cloudflare(source, `${sourcePath}/cors`, "GET", undefined, true),
@@ -1218,12 +1474,11 @@ async function syncNextBucketSettings(db: Client, migration: Row) {
     const rules = Array.isArray(cors?.rules) ? cors.rules : []
     await cloudflare(target, `${targetPath}/cors`, rules.length ? "PUT" : "DELETE", rules.length ? { rules } : undefined, true)
     await cloudflare(target, `${targetPath}/domains/managed`, "PUT", { enabled: domain?.enabled === true })
-    await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying'))`, [item.id, JSON.stringify({ status: "synced", attempts: attempts + 1, syncedAt: new Date().toISOString() })])
+    await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying','completed'))`, [item.id, JSON.stringify({ status: "synced", attempts: attempts + 1, syncedAt: new Date().toISOString() })])
     return { settings: "progress", itemId: item.id }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
-    await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying'))`, [item.id, JSON.stringify({ status: attempts >= 2 ? "failed" : "pending", attempts: attempts + 1, error: message, updatedAt: new Date().toISOString() })])
-    if (attempts >= 2) await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message=$2,updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id, `Bucket settings sync failed for ${item.source_bucket}: ${message}`])
+    await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{orchestratorSettings}',$2::jsonb),updated_at=now() where i.id=$1 and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying','completed'))`, [item.id, JSON.stringify({ status: attempts >= 2 ? "failed" : "pending", attempts: attempts + 1, error: message, updatedAt: new Date().toISOString() })])
     return { settings: attempts >= 2 ? "failed" : "retry", itemId: item.id, error: message }
   }
 }
@@ -1267,13 +1522,27 @@ async function activateTargetAndCompleteMigration(db: Client, migration: Row) {
 async function finishOrRepair(db: Client, migration: Row, generation: number) {
   const active = await db.query(`select id from drive_migrations where id=$1 and status in('running','verifying')`, [migration.id])
   if (!active.rowCount) return { verification: "canceled" }
-  const transfers = await db.query(`
-    select not exists(select 1 from drive_migration_items i where i.migration_id=$1
-        and (coalesce(i.progress->'migrationInventory'->>'status','')<>'completed'
-          or coalesce(i.progress->'migrationQueue'->>'status','')<>'completed'))
-      and not exists(select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $2 and j.status<>'completed') ready
-  `, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`])
-  if (transfers.rows[0]?.ready !== true) return { verification: "waiting_for_transfers" }
+  if (String(opts(migration).executionMode || "super_slurper") === "migration_workers") {
+    const projection = await db.query(`select snapshot from drive_migration_worker_live_state where migration_id=$1 limit 1`, [migration.id])
+    const snapshot = projection.rows[0]?.snapshot
+    const directQueue = snapshot && Number(snapshot.workerGeneration) === generation && Number(snapshot.totalJobs) > 0
+    const transfers = await db.query(`select not exists(select 1 from drive_migration_items i where i.migration_id=$1
+      and coalesce(i.progress->'migrationInventory'->>'status','')<>'completed') inventory_ready`, [migration.id])
+    if (transfers.rows[0]?.inventory_ready !== true) return { verification: "waiting_for_transfers" }
+    if (directQueue) {
+      if (Number(snapshot.remainingJobs || 0) > 0) return { verification: "waiting_for_transfers", jobs: snapshot.remainingJobs }
+      if (Number(snapshot.failedJobs || 0) > 0 || Number(snapshot.canceledJobs || 0) > 0) return { verification: "failed", reason: "queue_jobs_failed", jobs: snapshot.failedJobs }
+      if (Number(snapshot.completedJobs || 0) !== Number(snapshot.totalJobs || 0)) return { verification: "waiting_for_transfers" }
+    } else {
+      const jobs = await db.query(`select exists(select 1 from drive_repair_jobs j where j.migration_id=$1 and j.work_key like $2 and j.status<>'completed') pending`, [migration.id, `migration:${migration.id}:generation:${generation}:inventory:%`])
+      if (jobs.rows[0]?.pending === true) return { verification: "waiting_for_transfers" }
+    }
+  } else {
+    const inventory = await db.query(`select not exists(select 1 from drive_migration_items i where i.migration_id=$1
+      and (coalesce(i.progress->'migrationInventory'->>'status','')<>'completed'
+        or coalesce(i.progress->'migrationQueue'->>'status','')<>'completed')) ready`, [migration.id])
+    if (inventory.rows[0]?.ready !== true) return { verification: "waiting_for_transfers" }
+  }
   const states = await db.query(`select status,missing_objects,mismatched_objects,extra_objects from drive_migration_verification_state where migration_id=$1 and generation=$2`, [migration.id, generation])
   if (states.rows.some((row) => row.status === "failed")) {
     const failed = await db.query(`select i.source_bucket,v.last_error,v.attempt_count from drive_migration_verification_state v join drive_migration_items i on i.id=v.migration_item_id where v.migration_id=$1 and v.generation=$2 and v.status='failed' order by i.source_bucket`, [migration.id, generation])
@@ -1287,11 +1556,69 @@ async function finishOrRepair(db: Client, migration: Row, generation: number) {
   const mismatched = states.rows.reduce((n, row) => n + Number(row.mismatched_objects), 0)
   const extra = states.rows.reduce((n, row) => n + Number(row.extra_objects), 0)
   if (missing || mismatched || (opts(migration).verifyStrictDestination === true && extra)) {
-    await db.query(`update drive_migrations set status='verification_failed',sync_status='failed',sync_message=$2,last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id, `File Scanner verification found ${missing} missing, ${mismatched} mismatched, ${extra} extra; repair is available`])
-    return { verification: "failed", missing, mismatched, extra, repairAvailable: true }
+    const retryable = await db.query(`select i.id,i.progress,
+        coalesce(nullif(i.progress->'migrationQueue'->>'verificationRetryCount','')::int,0) retry_count
+      from drive_migration_items i join drive_migration_verification_state v on v.migration_item_id=i.id
+      where i.migration_id=$1 and v.generation=$2 and v.status='completed'
+        and (v.missing_objects>0 or v.mismatched_objects>0 or (v.extra_objects>0 and $3::boolean))`,
+    [migration.id, generation, opts(migration).verifyStrictDestination === true])
+    const exhausted = retryable.rows.filter((row) => Number(row.retry_count || 0) >= 1)
+    const retryItems = retryable.rows.filter((row) => Number(row.retry_count || 0) < 1)
+    if (!retryItems.length) {
+      const failedIds = retryable.rows.map((row) => row.id)
+      await db.query(`update drive_migration_items i set slurper_status='failed',last_progress_at=now(),updated_at=now(),
+          progress=jsonb_set(jsonb_set(coalesce(i.progress,'{}'::jsonb),'{stage}','"verification_retry_exhausted"'::jsonb),'{live}',
+            coalesce(i.progress->'live','{}'::jsonb)||jsonb_build_object('status','failed','failedObjects',
+              coalesce((select v.missing_objects+v.mismatched_objects from drive_migration_verification_state v where v.migration_item_id=i.id and v.generation=$2),0),'updatedAt',now()))
+        where i.id=any($1::uuid[])`, [failedIds, generation])
+      await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message=$2,last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id, `File Scanner verification still found ${missing} missing, ${mismatched} mismatched, ${extra} extra after the automatic failed-object retry`])
+      return { verification: "failed", missing, mismatched, extra, retryCount: 1 }
+    }
+    if (exhausted.length) {
+      await db.query(`update drive_migration_items i set slurper_status='failed',last_progress_at=now(),updated_at=now(),
+          progress=jsonb_set(jsonb_set(coalesce(i.progress,'{}'::jsonb),'{stage}','"verification_retry_exhausted"'::jsonb),'{live}',
+            coalesce(i.progress->'live','{}'::jsonb)||jsonb_build_object('status','failed','failedObjects',
+              coalesce((select v.missing_objects+v.mismatched_objects from drive_migration_verification_state v where v.migration_item_id=i.id and v.generation=$2),0),'updatedAt',now()))
+        where i.id=any($1::uuid[])`, [exhausted.map((row) => row.id), generation])
+    }
+    const retryIds = retryItems.map((row) => row.id)
+    await db.query("begin")
+    try {
+      const requeued = await db.query(`update drive_repair_jobs j set status='pending',claimed_by_agent_id=null,claim_token=null,claimed_at=null,started_at=null,
+          last_heartbeat_at=null,completed_at=null,error=null,summary='Retrying objects that failed independent verification',progress='{}'::jsonb,
+          result=jsonb_set(coalesce(j.result,'{}'::jsonb),'{verificationRetryCount}',to_jsonb(coalesce((j.result->>'verificationRetryCount')::int,0)+1)),updated_at=now()
+        where j.migration_id=$1 and j.mode='migration' and j.status='completed'
+          and j.payload->'itemIds'->>0=any($2::text[])
+          and j.payload->>'workerGeneration'=$4::int::text
+          and exists(select 1 from drive_bucket_verify_diffs d join drive_migration_verification_state v on v.migration_item_id=d.migration_item_id
+            where d.migration_item_id=any($3::uuid[]) and d.migration_item_id::text=j.payload->'itemIds'->>0
+              and v.generation=$4::int and d.kind in('missing','size_mismatch')
+              and d.key=j.payload->'inventoryObjects'->0->>'key')`,
+      [migration.id, retryIds, retryIds, generation])
+      if (!requeued.rowCount) {
+        await db.query(`update drive_migration_items set slurper_status='failed',last_progress_at=now(),updated_at=now(),
+            progress=jsonb_set(coalesce(progress,'{}'::jsonb),'{stage}','"verification_retry_unavailable"'::jsonb) where id=any($1::uuid[])`, [retryIds])
+        await db.query(`update drive_migrations set status='failed',sync_status='failed',sync_message='File Scanner found failed objects but no matching durable worker jobs were available to retry',last_synced_at=now(),updated_at=now() where id=$1`, [migration.id])
+        await db.query("commit")
+        return { verification: "failed", missing, mismatched, extra, reason: "failed_object_jobs_missing" }
+      }
+      await db.query(`delete from drive_bucket_verify_diffs where migration_item_id=any($1::uuid[])`, [retryIds])
+      await db.query(`update drive_migration_verification_state set status='blocked',phase='source',source_scan_id=null,destination_scan_id=null,
+          source_cursor=null,destination_cursor=null,source_objects=0,source_bytes=0,destination_objects=0,destination_bytes=0,
+          missing_objects=0,mismatched_objects=0,extra_objects=0,attempt_count=0,attempt_generation=null,last_error=null,
+          lease_owner=null,lease_expires_at=null,completed_at=null,updated_at=now()
+        where migration_id=$1 and generation=$2 and migration_item_id=any($3::uuid[])`, [migration.id, generation, retryIds])
+      await db.query(`update drive_migration_items i set slurper_status='running',last_progress_at=now(),updated_at=now(),
+          progress=jsonb_set(jsonb_set(coalesce(i.progress,'{}'::jsonb),'{migrationQueue,verificationRetryCount}',
+            to_jsonb(coalesce(nullif(i.progress->'migrationQueue'->>'verificationRetryCount','')::int,0)+1),true),'{live}',
+            coalesce(i.progress->'live','{}'::jsonb)||jsonb_build_object('status','retrying','failedObjects',0,'updatedAt',now()))
+        where i.id=any($1::uuid[])`, [retryIds])
+      await db.query(`update drive_migrations set status='running',sync_status='running',sync_message=$2,completed_at=null,last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`,
+        [migration.id, `Retrying failed objects in ${retryIds.length} bucket(s); destination overwrites are disabled`])
+      await db.query("commit")
+    } catch (error) { await db.query("rollback"); throw error }
+    return { verification: "retrying_failed_objects", missing, mismatched, extra, retriedBuckets: retryIds.length }
   }
-  const settings = await syncNextBucketSettings(db, migration)
-  if (settings.settings !== "synced") return { verification: settings.settings === "failed" ? "failed" : "settings_sync", missing, mismatched, extra, ...settings }
   const completion = await activateTargetAndCompleteMigration(db, migration)
   if (!completion.activated) return { verification: "canceled" }
   return { verification: "completed", missing, mismatched, extra, backendOrchestrator: completion.backendOrchestrator }
@@ -1336,25 +1663,101 @@ async function workerEndpointAvailable(db: Client, migrationId: string, orchestr
   return true
 }
 
-async function migrationQueueRequest(db: Client, env: Env, action: "seed" | "sync", migrationId: string, generation: number) {
+async function seedMigrationQueue(db: Client, migrationId: string, generation: number) {
   const configured = await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)
   const settings = configured.rows[0]?.value || {}
-  if (!String(settings.queueDatabaseUrl || "").trim()) return { configured: false, complete: false, inserted: 0, synced: 0 }
-  const originRow = await db.query(`select value->>'panelOrigin' panel_origin from drive_app_settings where key='orchestration-panel-origin' limit 1`)
-  const base = String(env.PANEL_URL || originRow.rows[0]?.panel_origin || "").trim().replace(/\/+$/, "")
-  if (!base) throw new Error("Panel URL is unavailable for migration queue synchronization")
-  const response = await fetch(`${base}/api/internal/migration-queue`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${String(env.MIGRATION_ORCHESTRATOR_SECRET || "")}` },
-    body: JSON.stringify({ action, migrationId, generation, limit: action === "seed" ? 100_000 : 1_000 }),
-    signal: AbortSignal.timeout(45_000),
-  })
-  const result = await response.json().catch(() => ({})) as Row
-  if (!response.ok || result.ok !== true) throw new Error(`Migration queue ${action} failed (HTTP ${response.status}): ${String(result.error || "unknown error")}`)
-  return { configured: true, complete: result.complete === true, inserted: Number(result.inserted || 0), synced: Number(result.synced || 0) }
+  const queueUrl = String(settings.queueDatabaseUrl || "").trim()
+  if (!queueUrl) return { configured: false, complete: false, inserted: 0 }
+  const parsed = new URL(queueUrl)
+  parsed.searchParams.delete("sslmode")
+  const sslMode = new URL(queueUrl).searchParams.get("sslmode")?.toLowerCase()
+  const queue = new Client({ connectionString: parsed.toString(), ssl: ["disable"].includes(sslMode || "") || ["localhost", "127.0.0.1"].includes(parsed.hostname) ? false : { rejectUnauthorized: false }, connectionTimeoutMillis: 8_000, keepAlive: true, application_name: "drive-migration-orchestrator-seed" })
+  await queue.connect()
+  try {
+    // Seed one adaptive page per Orchestrator cycle. The cursor commits with
+    // queue rows, so a crash replays at most this page and ON CONFLICT is safe.
+    // Keep the JS mapping bounded for the 10 ms CPU budget while growing fast
+    // enough to avoid taking a minute per small page on large migrations.
+    const queueStartedAt = Date.now()
+    const limit = Math.max(MIN_QUEUE_BATCH_SIZE, Math.min(MAX_QUEUE_BATCH_SIZE, adaptiveQueueBatchSize))
+    await queue.query("begin")
+    await queue.query(`insert into drive_migration_queue_meta(migration_id,generation,status) values($1,$2,'seeding') on conflict(migration_id,generation) do nothing`, [migrationId, generation])
+    const meta = (await queue.query(`select seed_cursor,seed_complete from drive_migration_queue_meta where migration_id=$1 and generation=$2 for update`, [migrationId, generation])).rows[0]
+    let cursorAt: string | null = null
+    let cursorId: string | null = null
+    if (meta.seed_cursor) { const parts = String(meta.seed_cursor).split("|"); cursorAt = parts[0] || null; cursorId = parts[1] || null }
+    if (meta.seed_complete) {
+      const late = await db.query(`select exists(select 1 from drive_repair_jobs j where j.migration_id=$1 and j.mode='migration'
+        and greatest(1,coalesce(nullif(j.payload->>'workerGeneration','')::int,1))=$2
+        and ($3::timestamptz is null or (j.created_at,j.id)>($3::timestamptz,$4::uuid))) has_late_jobs`, [migrationId, generation, cursorAt, cursorId])
+      if (!late.rows[0]?.has_late_jobs) { await queue.query("commit"); return { configured: true, complete: true, inserted: 0 } }
+      await queue.query(`update drive_migration_queue_meta set seed_complete=false,status='seeding',updated_at=now() where migration_id=$1 and generation=$2`, [migrationId, generation])
+    }
+    const { rows } = await db.query(`
+      select j.id,j.status,j.payload job_payload,j.progress,j.result,j.summary,j.error,j.claimed_by_agent_id,j.claim_token,j.created_at,j.created_at::text seed_created_at,j.updated_at,
+        m.options,s.cloudflare_account_id source_account,s.r2_access_key_id source_key,s.r2_secret_access_key source_secret,
+        t.cloudflare_account_id target_account,t.r2_access_key_id target_key,t.r2_secret_access_key target_secret,
+        i.items job_items
+      from drive_repair_jobs j join drive_migrations m on m.id=j.migration_id
+      join drive_accounts s on s.id=m.source_account_id join drive_accounts t on t.id=m.target_account_id
+      left join lateral (
+        select jsonb_agg(jsonb_build_object('id',i.id,'sourceBucket',i.source_bucket,'targetBucket',i.target_bucket,
+          'sourceObjects',i.source_objects,'sourceBytes',i.source_bytes,'slurperStatus',i.slurper_status,'progress',i.progress) order by i.created_at,i.id) items
+        from jsonb_array_elements_text(coalesce(j.payload->'itemIds','[]'::jsonb)) item_ref(item_id)
+        join drive_migration_items i on i.id::text=item_ref.item_id and i.migration_id=j.migration_id
+      ) i on true
+      where j.migration_id=$1 and j.mode='migration'
+        and greatest(1,coalesce(nullif(j.payload->>'workerGeneration','')::int,1))=$2
+        and ($3::timestamptz is null or (j.created_at,j.id)>($3::timestamptz,$4::uuid))
+      order by j.created_at,j.id limit $5`, [migrationId, generation, cursorAt, cursorId, limit + 1])
+    const page = rows.slice(0, limit)
+    if (!page.length) {
+      await queue.query(`update drive_migration_queue_meta set seed_complete=true,status='ready',updated_at=now() where migration_id=$1 and generation=$2`, [migrationId, generation])
+      await queue.query("commit")
+      return { configured: true, complete: true, inserted: 0 }
+    }
+    const first = page[0]
+    if (!first.source_account || !first.target_account || !first.source_key || !first.source_secret || !first.target_key || !first.target_secret) throw new Error(`Migration ${migrationId} has incomplete R2 credentials; queue seeding stopped before dispatch`)
+    await queue.query(`update drive_migration_queue_meta set execution_config=coalesce(execution_config,$3::jsonb),updated_at=now() where migration_id=$1 and generation=$2`, [migrationId, generation, JSON.stringify({ migration: { id: migrationId, options: first.options || {}, pathPrefix: (first.options || {}).pathPrefix || null }, source: { accountId: first.source_account, accessKeyId: first.source_key, secretAccessKey: first.source_secret }, target: { accountId: first.target_account, accessKeyId: first.target_key, secretAccessKey: first.target_secret } })])
+    const queueRows = page.map((row) => ({
+      id: row.id, migration_id: migrationId, generation,
+      status: row.status === "completed" ? "completed" : row.status === "failed" ? "failed" : "pending",
+      payload: { job: { id: row.id, mode: "migration", migrationId, verifyAllBuckets: true, strictCompletion: true, kind: row.job_payload?.kind, progress: row.progress || {} }, ...(row.job_payload?.workerShard ? { workerShard: row.job_payload.workerShard } : {}), ...(typeof row.job_payload?.workerGeneration === "number" ? { workerGeneration: row.job_payload.workerGeneration } : {}), ...(Array.isArray(row.job_payload?.inventoryObjects) ? { inventoryObjects: row.job_payload.inventoryObjects } : {}), items: Array.isArray(row.job_items) ? row.job_items : [] },
+      progress: row.progress || {}, result: row.result || {}, summary: row.summary, error: row.error, agent_id: row.claimed_by_agent_id, claim_token: row.claim_token, attempts: 0, created_at: row.created_at, updated_at: row.updated_at,
+    }))
+    await queue.query(`insert into drive_migration_queue_jobs(id,migration_id,generation,status,payload,progress,result,summary,error,agent_id,claim_token,attempts,created_at,updated_at)
+      select x.id,x.migration_id,x.generation,x.status,x.payload,x.progress,x.result,x.summary,x.error,x.agent_id,x.claim_token,x.attempts,x.created_at,x.updated_at
+      from jsonb_to_recordset($1::jsonb) as x(id uuid,migration_id uuid,generation integer,status text,payload jsonb,progress jsonb,result jsonb,summary text,error text,agent_id uuid,claim_token uuid,attempts integer,created_at timestamptz,updated_at timestamptz)
+      on conflict(id) do update set payload=excluded.payload where drive_migration_queue_jobs.status='pending'`, [JSON.stringify(queueRows)])
+    const last = page[page.length - 1]
+    const complete = rows.length <= limit
+    await queue.query(`update drive_migration_queue_meta set seed_cursor=$3,seed_complete=$4,status=case when $4 then 'ready' else 'seeding' end,total_jobs=(select count(*) from drive_migration_queue_jobs where migration_id=$1 and generation=$2),updated_at=now() where migration_id=$1 and generation=$2`, [migrationId, generation, `${last.seed_created_at}|${last.id}`, complete])
+    await queue.query("commit")
+    tuneQueueBatchSize(Date.now() - queueStartedAt, true)
+    return { configured: true, complete, inserted: page.length }
+  } catch (error) { tuneQueueBatchSize(Number.MAX_SAFE_INTEGER, false); await queue.query("rollback").catch(() => undefined); throw error }
+  finally { await queue.end().catch(() => undefined) }
 }
 
-async function dispatchWorkers(db: Client, env: Env, migration: Row) {
+// Status mirroring remains a separate bounded control-plane operation while
+// queue materialization itself is performed directly by this Worker.
+async function migrationQueueRequest(db: Client, env: Env, migrationId: string, generation: number, action: "sync" | "cleanup" = "sync") {
+  const configured = await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)
+  const settings = configured.rows[0]?.value || {}
+  if (!String(settings.queueDatabaseUrl || "").trim()) return { configured: false, complete: false, synced: 0, cleaned: action === "cleanup" }
+  const originRow = await db.query(`select value->>'panelOrigin' panel_origin from drive_app_settings where key='orchestration-panel-origin' limit 1`)
+  const base = String(env.PANEL_URL || originRow.rows[0]?.panel_origin || "").trim().replace(/\/+$/, "")
+  if (!base) throw new Error("Panel URL is unavailable for migration queue status synchronization")
+  const response = await fetch(`${base}/api/internal/migration-queue`, {
+    method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${String(env.MIGRATION_ORCHESTRATOR_SECRET || "")}` },
+    body: JSON.stringify({ action, migrationId, generation, limit: action === "cleanup" ? 100_000 : 1_000 }), signal: AbortSignal.timeout(45_000),
+  })
+  const result = await response.json().catch(() => ({})) as Row
+  if (!response.ok || result.ok !== true) throw new Error(`Migration queue status sync failed (HTTP ${response.status}): ${String(result.error || "unknown error")}`)
+  return { configured: true, complete: result.complete === true, synced: Number(result.synced || 0), cleaned: result.cleaned === true }
+}
+
+async function dispatchWorkers(db: Client, env: Env, migration: Row, activeQueueWorkerInstances: string[] = []) {
   const generation = integer(opts(migration).workerGeneration, 1, 1, 1000000)
   const stopped = await db.query(`
     select 1 from drive_repair_jobs j
@@ -1366,7 +1769,7 @@ async function dispatchWorkers(db: Client, env: Env, migration: Row) {
   const configRows = await db.query(`select key,value from drive_app_settings where key in('migration-orchestrator','migration-workers')`)
   const orchestration = configRows.rows.find((row) => row.key === "migration-orchestrator")?.value || {}
   const workerSettings = configRows.rows.find((row) => row.key === "migration-workers")?.value || {}
-  if (!(await githubWorkerSecretsAreCurrent(orchestration, workerSettings))) return 0
+  if (!(await githubWorkerDispatchConfigurationIsCurrent(orchestration, workerSettings))) return 0
   // Missing heartbeats during an endpoint outage do not mean the GitHub
   // processes need replacing. Keep their slots and durable file checkpoints.
   const directQueueMode = Boolean(String(workerSettings.queueDatabaseUrl || "").trim())
@@ -1377,12 +1780,12 @@ async function dispatchWorkers(db: Client, env: Env, migration: Row) {
   const endpointRecoveryGrace = Date.parse(String(recovery.rows[0]?.recovery_until || "")) > Date.now()
   const budget = integer(orchestration.maxDispatchesPerCycle, 100, 1, 100)
   const stranded = await db.query(`select id from drive_agent_runs where run_type='github_dispatch' and status='pending' and payload->>'migrationId'=$1 and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$2 and coalesce(payload->>'phase','created') in('created','queued') order by created_at limit $3`, [migration.id, generation, budget])
-  for (const row of stranded.rows) await env.GITHUB_DISPATCH_QUEUE.send({ intentId: row.id }, { contentType: "json" })
+  let queued = 0
+  const dispatchIntents: string[] = stranded.rows.map((row) => String(row.id))
   // Every registered GitHub workflow contributes its configured capacity to
   // every active worker-pool migration. Re-read this set on every cycle so a
   // workflow registered mid-migration joins automatically.
-  const agents = await db.query(`select id,github_repo_owner,github_repo_name,github_workflow_file,github_ref,github_token,least(5,greatest(1,coalesce(worker_count,1))) worker_count from drive_agents where provider='github_actions' and status<>'disabled' and github_token is not null and github_repo_owner is not null and github_repo_name is not null and github_workflow_file is not null order by created_at,id`)
-  let queued = stranded.rowCount || 0
+  const agents = await db.query(`select id,github_repo_owner,github_repo_name,github_workflow_file,github_ref,github_token,least(5,greatest(1,coalesce(worker_count,1))) worker_count from drive_agents where provider='github_actions' and status<>'disabled' and capabilities @> '["bulk_migrate"]'::jsonb and github_token is not null and github_repo_owner is not null and github_repo_name is not null and github_workflow_file is not null order by created_at,id`)
   const githubRunsByWorkflow = new Map<string, Row[]>()
   const activeByWorkflow = new Map<string, Set<string>>()
   const blockedWorkflows = new Set<string>()
@@ -1460,7 +1863,7 @@ async function dispatchWorkers(db: Client, env: Env, migration: Row) {
       }
       const remoteStatus = String(remote?.status || "").toLowerCase()
       const remoteStartedAt = Date.parse(String(remote?.run_started_at || remote?.created_at || ""))
-      const rotationDue = ["in_progress", "waiting"].includes(remoteStatus)
+      const rotationDue = remoteStatus === "in_progress"
         && Number.isFinite(remoteStartedAt)
         && Date.now() - remoteStartedAt >= GITHUB_WORKER_MAX_RUNTIME_SECONDS * 1000
       if (remote && rotationDue) {
@@ -1471,6 +1874,21 @@ async function dispatchWorkers(db: Client, env: Env, migration: Row) {
             await db.query(`update drive_agent_runs set summary='Worker runtime window reached; GitHub cancellation requested before replacement',payload=payload||$2::jsonb,updated_at=now() where id=$1 and status in('pending','running')`, [tracked.id, JSON.stringify({ rotationRequestedAt: new Date().toISOString(), rotationReason: "github_runtime_window" })])
           }
         }
+        continue
+      }
+      // Direct-Neon workers heartbeat in the queue database, not in
+      // drive_agent_runs. Their queue heartbeat is the source of truth for
+      // capacity; the run row only records that GitHub accepted dispatch.
+      if (directQueueMode && activeQueueWorkerInstances.includes(instanceId)) {
+        agentOccupancy += 1
+        continue
+      }
+      // A queued/waiting workflow has not started a worker process and cannot
+      // heartbeat yet. Keep its slot reserved until GitHub starts or cancels
+      // it; treating queue wait time as a stale worker repeatedly canceled
+      // valid dispatches and serialized slow cancel/check calls in every cycle.
+      if (remote && ["queued", "waiting", "requested", "pending"].includes(remoteStatus)) {
+        agentOccupancy += 1
         continue
       }
       const heartbeatStale = Date.parse(String(tracked.updated_at || "")) < Date.now() - 3 * 60_000
@@ -1512,12 +1930,152 @@ async function dispatchWorkers(db: Client, env: Env, migration: Row) {
         returning id
       `, [agent.id, JSON.stringify({ migrationId: migration.id, workerGeneration: generation, pool: true, workerInstanceId, source: "migration_orchestrator", phase: "created" }), migration.id, generation])
       if (!intent.rows[0]) return queued
-      await env.GITHUB_DISPATCH_QUEUE.send({ intentId: intent.rows[0].id }, { contentType: "json" })
-      await db.query(`update drive_agent_runs set payload=payload||'{"phase":"queued"}'::jsonb,summary='Queued for independent GitHub dispatch consumer',updated_at=now() where id=$1`, [intent.rows[0].id])
-      queued += 1
+      dispatchIntents.push(String(intent.rows[0].id))
     }
   }
+  // Dispatch in small concurrent batches. The old serial loop could take
+  // minutes to fill a configured pool, while each dispatch held a database
+  // transaction open across GitHub API calls. Three concurrent slots keep
+  // connection pressure bounded while allowing the worker pool to start.
+  const dispatchConcurrency = 3
+  for (let offset = 0; offset < dispatchIntents.length; offset += dispatchConcurrency) {
+    const batch = dispatchIntents.slice(offset, offset + dispatchConcurrency)
+    const outcomes = await Promise.all(batch.map(async (intentId) => {
+      try {
+        return await consumeDispatch(env, intentId, 0)
+      } catch (error) {
+        console.error("New durable GitHub dispatch intent deferred", intentId, error instanceof Error ? error.message : String(error))
+        return "deferred"
+      }
+    }))
+    queued += outcomes.filter((outcome) => ["accepted", "awaiting_reconciliation", "reconciled"].includes(outcome)).length
+  }
   return queued
+}
+
+async function dispatchBackendWorkers(db: Client, env: Env, migration: Row, directQueueMode: boolean) {
+  const generation = integer(opts(migration).workerGeneration, 1, 1, 1000000)
+  const work = await db.query(`select
+    (select count(*)::int from drive_migration_items i join drive_migrations m on m.id=i.migration_id
+      join drive_bucket_scans s on s.id::text=i.progress->'migrationInventory'->>'sourceScanId'
+      where i.migration_id=$1 and m.options->>'executionMode'='migration_workers'
+        and coalesce(i.progress->'migrationInventory'->>'status','') not in('completed','failed')
+        and ((s.status='pending' and (s.attempt_count=0 or s.updated_at<=now()-make_interval(mins=>least(30,power(2,least(s.attempt_count,5))::int))))
+          or (s.status='running' and (s.lease_expires_at is null or s.lease_expires_at<now())))) inventory_pending,
+    (select count(*)::int from drive_migration_verification_state v join drive_migrations m on m.id=v.migration_id
+      join drive_migration_items i on i.id=v.migration_item_id
+      where v.migration_id=$1 and v.generation=$2 and m.status in('running','verifying')
+        and (v.status='pending' and (v.attempt_count=0 or v.updated_at<=now()-make_interval(mins=>least(30,power(2,least(v.attempt_count,5))::int)))
+          or v.status='running' and (v.lease_expires_at is null or v.lease_expires_at<now()))
+        and (m.options->>'executionMode' is distinct from 'migration_workers' or (
+          i.progress->'migrationInventory'->>'status'='completed' and i.progress->'migrationQueue'->>'status'='completed'
+          and ($3::boolean or not exists(select 1 from drive_repair_jobs j where j.migration_id=m.id
+            and j.work_key like format('migration:%s:generation:%s:inventory:%%',m.id,$2)
+            and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed'))))) verification_pending`, [migration.id, generation, directQueueMode])
+  const pendingTaskCount = Number(work.rows[0]?.inventory_pending || 0) + Number(work.rows[0]?.verification_pending || 0)
+  const diagnostics: Row = {
+    pendingTasks: pendingTaskCount,
+    pendingInventoryScans: Number(work.rows[0]?.inventory_pending || 0),
+    pendingVerifications: Number(work.rows[0]?.verification_pending || 0),
+    generation,
+  }
+  if (!pendingTaskCount) {
+    const canceled = await db.query(`update drive_agent_runs set status='canceled',completed_at=now(),summary='No scan or verification work remained before this Backend Worker dispatch started',payload=payload||jsonb_build_object('phase','canceled_no_work','canceledAt',now()),updated_at=now()
+      where run_type='github_backend_dispatch' and status='pending' and payload->>'migrationId'=$1
+        and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$2
+        and coalesce(payload->>'phase','created') in('created','queued')`, [migration.id, generation])
+    return { dispatched: 0, canceledIntents: canceled.rowCount || 0, reason: "no_pending_scan_or_verification_tasks", ...diagnostics }
+  }
+  const configuration = await db.query(`select key,value from drive_app_settings where key in('migration-orchestrator','migration-workers')`)
+  const orchestration = configuration.rows.find((row) => row.key === "migration-orchestrator")?.value || {}
+  const workerSettings = configuration.rows.find((row) => row.key === "migration-workers")?.value || {}
+  const secretSyncDiagnostics = {
+    statusReady: String(workerSettings.secretSyncStatus || "") === "ready",
+    urlMatches: String(workerSettings.synchronizedServerUrl || "").replace(/\/+$/, "") === String(orchestration.orchestratorUrl || "").replace(/\/+$/, ""),
+    secretLengthValid: String(workerSettings.sharedSecret || "").length >= 24 && String(workerSettings.sharedSecret || "").length <= MAX_SECRET_LENGTH,
+    synchronizedHashMatches: String(workerSettings.synchronizedSecretHash || "") === await sha256Hex(String(workerSettings.sharedSecret || "")),
+  }
+  diagnostics.secretSync = secretSyncDiagnostics
+  if (!(await githubWorkerDispatchConfigurationIsCurrent(orchestration, workerSettings))) {
+    const reason = !secretSyncDiagnostics.statusReady ? "backend_worker_secret_sync_status_not_ready"
+      : !secretSyncDiagnostics.urlMatches ? "backend_worker_secret_sync_url_mismatch"
+        : !secretSyncDiagnostics.secretLengthValid ? "backend_worker_shared_secret_invalid"
+          : "backend_worker_secret_sync_hash_mismatch"
+    return { dispatched: 0, reason, ...diagnostics }
+  }
+  if (!(await workerEndpointAvailable(db, migration.id, orchestration))) {
+    return { dispatched: 0, reason: "migration_orchestrator_endpoint_unavailable", ...diagnostics }
+  }
+  const activeRuns = await db.query(`select r.*,a.github_repo_owner,a.github_repo_name,a.github_workflow_file,a.github_ref,a.github_token
+    from drive_agent_runs r join drive_agents a on a.id=r.agent_id
+    where r.run_type='github_backend_dispatch' and r.status in('pending','running')
+      and r.payload->>'migrationId'=$1 and greatest(1,coalesce(nullif(r.payload->>'workerGeneration','')::int,1))=$2
+      and a.github_token is not null`, [migration.id, generation])
+  for (const run of activeRuns.rows) {
+    await reconcileGitHubIntent(db, run, run).catch((error) => console.warn("Backend Worker GitHub run reconciliation deferred", run.id, error instanceof Error ? error.message : String(error)))
+  }
+  const stranded = await db.query(`select id from drive_agent_runs where run_type='github_backend_dispatch' and status='pending'
+    and payload->>'migrationId'=$1 and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$2
+    and coalesce(payload->>'phase','created') in('created','queued') order by created_at limit 10`, [migration.id, generation])
+  let dispatched = 0
+  for (let offset = 0; offset < stranded.rows.length; offset += 3) {
+    const batch = stranded.rows.slice(offset, offset + 3)
+    const outcomes = await Promise.all(batch.map(async (run) => {
+      try { return await consumeDispatch(env, String(run.id), 0) }
+      catch (error) {
+        console.error("Backend Worker dispatch intent deferred", run.id, error instanceof Error ? error.message : String(error))
+        return "deferred"
+      }
+    }))
+    dispatched += outcomes.filter((outcome) => ["accepted", "awaiting_reconciliation", "reconciled"].includes(outcome)).length
+  }
+  const agents = await db.query(`select id,github_repo_owner,github_repo_name,github_workflow_file,github_ref,github_token,
+      least(5,greatest(1,coalesce(worker_count,1))) worker_count
+    from drive_agents where provider='github_actions' and status<>'disabled'
+      and capabilities @> '["scan","verify"]'::jsonb and not capabilities @> '["bulk_migrate"]'::jsonb
+      and metadata->>'workerKind'='backend'
+      and github_token is not null and github_repo_owner is not null and github_repo_name is not null
+      and github_workflow_file is not null order by created_at,id`)
+  diagnostics.eligibleAgents = agents.rowCount || 0
+  const totalActive = await db.query(`select count(*)::int count from drive_agent_runs r join drive_agents a on a.id=r.agent_id
+    where r.run_type='github_backend_dispatch' and r.status in('pending','running')
+      and r.payload->>'migrationId'=$1 and greatest(1,coalesce(nullif(r.payload->>'workerGeneration','')::int,1))=$2
+      and a.metadata->>'workerKind'='backend'`, [migration.id, generation])
+  const activeBackendRuns = Number(totalActive.rows[0]?.count || 0)
+  diagnostics.activeRuns = activeBackendRuns
+  if (!agents.rowCount) return { dispatched, reason: "no_eligible_backend_worker_agent", ...diagnostics }
+  let remainingDemand = Math.max(0, pendingTaskCount - activeBackendRuns)
+  diagnostics.remainingDemand = remainingDemand
+  if (!remainingDemand) return { dispatched, reason: dispatched ? "existing_backend_dispatches_started" : "pending_tasks_already_covered_by_active_runs", ...diagnostics }
+  for (const agent of agents.rows) {
+    const active = await db.query(`select count(*)::int count from drive_agent_runs
+      where agent_id=$1 and run_type='github_backend_dispatch' and status in('pending','running')
+        and payload->>'migrationId'=$2 and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$3`, [agent.id, migration.id, generation])
+    const activeCount = Number(active.rows[0]?.count || 0)
+    const vacancies = Math.max(0, Math.min(5, Number(agent.worker_count || 1)) - activeCount)
+    const needed = Math.min(vacancies, remainingDemand)
+    remainingDemand -= needed
+    for (let slot = 0; slot < needed; slot += 1) {
+      const workerInstanceId = crypto.randomUUID()
+      const intent = await db.query(`insert into drive_agent_runs(id,agent_id,run_type,status,payload,summary,created_at,updated_at)
+        select gen_random_uuid(),$1,'github_backend_dispatch','pending',$2::jsonb,'Backend Worker dispatch queued',now(),now()
+        where exists(select 1 from drive_migrations where id=$3 and status in('running','verifying')
+          and greatest(1,coalesce(nullif(options->>'workerGeneration','')::int,1))=$4) returning id`,
+        [agent.id, JSON.stringify({ migrationId: migration.id, workerGeneration: generation, pool: true, workerType: "backend", workerInstanceId, source: "migration_orchestrator", phase: "created" }), migration.id, generation])
+      if (!intent.rows[0]) break
+      try {
+        const outcome = await consumeDispatch(env, String(intent.rows[0].id), 0)
+        if (["accepted", "awaiting_reconciliation", "reconciled"].includes(outcome)) dispatched += 1
+      } catch (error) {
+        console.error("New Backend Worker dispatch intent deferred", intent.rows[0].id, error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+  return {
+    dispatched,
+    reason: dispatched > 0 ? "backend_workers_dispatched" : stranded.rowCount ? "existing_backend_dispatches_reconciled_or_deferred" : "no_backend_worker_capacity_available",
+    ...diagnostics,
+  }
 }
 
 async function abortMigrationWorkers(db: Client, migrationId: string, reason: string) {
@@ -1628,7 +2186,7 @@ async function reconcileOrphanedGitHubDispatches(db: Client) {
     select r.payload->>'migrationId' migration_id,min(r.updated_at) oldest_updated_at
     from drive_agent_runs r
     join drive_agents a on a.id=r.agent_id and a.provider='github_actions' and a.github_token is not null
-    where r.run_type='github_dispatch' and r.status in('pending','running')
+    where r.run_type in('github_dispatch','github_backend_dispatch') and r.status in('pending','running')
       and nullif(r.payload->>'migrationId','') is not null
       and not exists(
         select 1 from drive_migrations m
@@ -1647,8 +2205,10 @@ async function reconcileOrphanedGitHubDispatches(db: Client) {
       set payload=payload||jsonb_build_object('githubAbortRequestedAt',coalesce(payload->>'githubAbortRequestedAt',now()::text)),
         summary=case when payload->>'githubAbortRequestedAt' is null then 'Migration is missing or terminal; stopping orphaned GitHub worker' else summary end,
         updated_at=now()
-      where run_type='github_dispatch' and status in('pending','running') and payload->>'migrationId'=$1
+      where run_type in('github_dispatch','github_backend_dispatch') and status in('pending','running') and payload->>'migrationId'=$1
     `, [migrationId])
+    await db.query(`update drive_agent_runs set status='canceled',summary='Migration is missing or terminal; Backend Worker dispatch stopped',completed_at=now(),updated_at=now()
+      where run_type='github_backend_dispatch' and status in('pending','running') and payload->>'migrationId'=$1`, [migrationId])
     const shutdown = await abortMigrationWorkers(db, migrationId, `Migration ${migrationId} is missing or terminal; stopping orphaned GitHub workers`)
     results.push({ migrationId, ...shutdown })
   }
@@ -1687,12 +2247,13 @@ async function consumeDispatch(env: Env, intentId: string, attempts: number) {
     const result = await db.query(`select r.*,a.github_repo_owner,a.github_repo_name,a.github_workflow_file,a.github_ref,a.github_token,a.status agent_status from drive_agent_runs r join drive_agents a on a.id=r.agent_id where r.id=$1 for update of r`, [intentId])
     const intent = result.rows[0]
     if (!intent || intent.external_run_id || ["completed", "failed", "canceled"].includes(intent.status)) { await db.query("commit"); transactionOpen = false; return "terminal" }
+    const workerKind = intent.run_type === "github_backend_dispatch" ? "backend" : "migration"
     let endpointConfiguration: Row | null = null
     if (intent.payload?.pool === true) {
       const current = await db.query(`select m.status,greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1)) generation,
         exists(select 1 from drive_repair_jobs j where j.migration_id=m.id and j.mode='migration' and j.status='canceled'
           and not exists(select 1 from drive_repair_jobs newer where newer.migration_id=j.migration_id and newer.mode='migration' and (newer.created_at,newer.id)>(j.created_at,j.id))) pool_stopped
-        from drive_migrations m where m.id=$1 for update`, [intent.payload.migrationId])
+        from drive_migrations m where m.id=$1`, [intent.payload.migrationId])
       const migration = current.rows[0]
       const intentGeneration = integer(intent.payload.workerGeneration, 1, 1, 1000000)
       if (!migration || migration.pool_stopped || !["running", "verifying"].includes(String(migration.status)) || Number(migration.generation) !== intentGeneration) {
@@ -1700,13 +2261,16 @@ async function consumeDispatch(env: Env, intentId: string, attempts: number) {
         await db.query("commit"); transactionOpen = false
         return "terminal"
       }
+    }
+    let workerSettings: Row = {}
+    if (intent.payload?.pool === true || workerKind === "backend") {
       const configuration = await db.query(`select key,value from drive_app_settings where key in('migration-orchestrator','migration-workers')`)
       const orchestration = configuration.rows.find((row) => row.key === "migration-orchestrator")?.value || {}
+      workerSettings = configuration.rows.find((row) => row.key === "migration-workers")?.value || {}
       endpointConfiguration = orchestration
-      const workerSettings = configuration.rows.find((row) => row.key === "migration-workers")?.value || {}
-      if (!(await githubWorkerSecretsAreCurrent(orchestration, workerSettings))) {
+      if (!(await githubWorkerDispatchConfigurationIsCurrent(orchestration, workerSettings))) {
         await db.query("commit"); transactionOpen = false
-        throw new Error("GitHub migration-worker URL or secret is not synchronized to the current configuration; dispatch is paused")
+        throw new Error("GitHub worker dispatch URL or secret is not configured for this deployment; dispatch is paused")
       }
     }
     if (intent.agent_status === "disabled" || !intent.github_token) throw new Error("Registered workflow is disabled or missing its GitHub token")
@@ -1720,13 +2284,14 @@ async function consumeDispatch(env: Env, intentId: string, attempts: number) {
       return "terminal"
     }
     const workerInstanceId = String(intent.payload.workerInstanceId)
-    const codeSync = await syncWorkerRepository({ token: intent.github_token, owner: intent.github_repo_owner, repo: intent.github_repo_name, workflow: intent.github_workflow_file || ".github/workflows/migration-worker.yml", sourceRepo: env.GITHUB_WORKER_SOURCE_REPO, activateActions: intent.agent_status === "dispatch_ready" })
+    const workerWorkflow = intent.github_workflow_file || (workerKind === "backend" ? ".github/workflows/backend-worker.yml" : ".github/workflows/migration-worker.yml")
+    const codeSync = await syncWorkerRepositoryOnce({ token: intent.github_token, owner: intent.github_repo_owner, repo: intent.github_repo_name, workflow: workerWorkflow, sourceRepo: workerKind === "backend" ? env.GITHUB_BACKEND_WORKER_SOURCE_REPO || env.GITHUB_WORKER_SOURCE_REPO : env.GITHUB_WORKER_SOURCE_REPO, activateActions: intent.agent_status === "dispatch_ready", workerKind })
     await db.query(`update drive_agents set github_ref=$2,updated_at=now() where id=$1`, [intent.agent_id, codeSync.defaultBranch])
     await db.query(`update drive_agent_runs set payload=payload||$2::jsonb where id=$1`, [intent.id, JSON.stringify({ sourceCommit: codeSync.sourceSha, workerCommit: codeSync.targetSha, ref: codeSync.defaultBranch })])
     await db.query(`update drive_agent_runs set payload=payload||$2::jsonb,summary='Submitting GitHub workflow dispatch',updated_at=now() where id=$1`, [intent.id, JSON.stringify({ phase: "dispatching", dispatchStartedAt: new Date().toISOString(), dispatchAttempt: attempts })])
     const response = await fetch(`https://api.github.com/repos/${encodeURIComponent(intent.github_repo_owner)}/${encodeURIComponent(intent.github_repo_name)}/dispatches`, {
       method: "POST", headers: { Authorization: `Bearer ${intent.github_token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Drive-Migration-Orchestrator", "Content-Type": "application/json" },
-      body: JSON.stringify({ event_type: "drive-migration-worker", client_payload: { migration_id: intent.payload.migrationId, worker_generation: intent.payload.workerGeneration, agent_id: intent.agent_id, worker_instance_id: workerInstanceId, workflow_file: intent.github_workflow_file || ".github/workflows/migration-worker.yml", code_ref: codeSync.targetSha, max_runtime_seconds: GITHUB_WORKER_MAX_RUNTIME_SECONDS } }), signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ event_type: workerKind === "backend" ? "drive-backend-worker" : "drive-migration-worker", client_payload: { migration_id: intent.payload.migrationId, worker_generation: intent.payload.workerGeneration, agent_id: intent.agent_id, worker_instance_id: workerInstanceId, server_url: endpointConfiguration?.orchestratorUrl || null, worker_secret: workerSettings.sharedSecret || null, workflow_file: workerWorkflow, code_ref: codeSync.targetSha, max_runtime_seconds: GITHUB_WORKER_MAX_RUNTIME_SECONDS } }), signal: AbortSignal.timeout(20_000),
     })
     if (!response.ok) throw new Error(`GitHub dispatch HTTP ${response.status}`)
     await db.query(`update drive_agent_runs set payload=payload||$2::jsonb,summary='GitHub accepted workflow dispatch; awaiting run reconciliation',updated_at=now() where id=$1`, [intent.id, JSON.stringify({ phase: "accepted", acceptedAt: new Date().toISOString() })])
@@ -1759,7 +2324,7 @@ async function complete(db: Client, owner: string, migrationId: string | null, r
 
 async function workerAuthorized(db: Client, agentId: string, token: unknown): Promise<Row | null> {
   if (typeof token !== "string" || token.length < 24 || token.length > MAX_SECRET_LENGTH) return null
-  const result = await db.query(`select id,name,status,capabilities from drive_agents where id=$1 limit 1`, [agentId])
+  const result = await db.query(`select id,name,status,capabilities,metadata from drive_agents where id=$1 limit 1`, [agentId])
   const agent = result.rows[0]
   if (!agent || agent.status === "disabled") return null
   const settings = await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)
@@ -1798,6 +2363,295 @@ async function workerPayload(db: Client, job: Row) {
     target: { accountId: target.cloudflare_account_id, accessKeyId: target.r2_access_key_id, secretAccessKey: target.r2_secret_access_key },
     items: selected.map((item) => ({ id: item.id, sourceBucket: item.source_bucket, targetBucket: item.target_bucket, sourceObjects: Number(item.source_objects || 0), sourceBytes: Number(item.source_bytes || 0), slurperStatus: item.slurper_status, progress: item.progress || {} })),
   }
+}
+
+async function claimBackendTask(db: Client, agent: Row, migrationId: string, generation: number, instanceId: string, directQueueMode: boolean) {
+  const owner = `${agent.id}:${instanceId}`
+  const claimed = await db.query(`with candidate as (
+      select s.id,s.migration_id,s.migration_item_id,s.account_id,s.bucket_name,s.prefix,s.cursor,s.last_key,
+        a.cloudflare_account_id,a.r2_access_key_id,a.r2_secret_access_key,
+        coalesce(bs.jurisdiction,'default') jurisdiction,
+        m.options->>'pathPrefix' migration_prefix,i.target_bucket
+      from drive_bucket_scans s
+      join drive_migrations m on m.id=s.migration_id
+      join drive_migration_items i on i.id=s.migration_item_id and i.migration_id=m.id
+      join drive_accounts a on a.id=s.account_id
+      left join drive_bucket_settings_snapshots bs on bs.account_id=s.account_id and bs.bucket_name=s.bucket_name
+      where s.migration_id=$1 and s.kind='source' and s.status in('pending','running')
+        and ((s.status='pending' and (s.attempt_count=0 or s.updated_at<=now()-make_interval(mins=>least(30,power(2,least(s.attempt_count,5))::int))))
+          or (s.status='running' and (s.lease_expires_at is null or s.lease_expires_at<now())))
+        and m.status in('running','verifying')
+        and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$2
+        and i.progress->'migrationInventory'->>'sourceScanId'=s.id::text
+        and coalesce(i.progress->'migrationInventory'->>'status','') not in('completed','failed')
+      order by s.updated_at,s.id for update of s skip locked limit 1
+    ), leased as (
+      update drive_bucket_scans s set status='running',lease_owner=$3,lease_expires_at=now()+interval '90 seconds',started_at=coalesce(started_at,now()),updated_at=now()
+      from candidate c where s.id=c.id returning s.id,s.cursor,s.last_key
+    ) select c.*,l.id scan_id,l.cursor scan_cursor,l.last_key scan_last_key from candidate c join leased l on l.id=c.id`, [migrationId, generation, owner])
+  const task = claimed.rows[0]
+  if (!task) {
+    await db.query("begin")
+    try {
+      const verification = await db.query(`select v.*,i.source_bucket,i.target_bucket,i.source_jurisdiction,
+          coalesce(target_settings.jurisdiction,i.source_jurisdiction,'default') target_jurisdiction,
+          m.source_account_id,m.target_account_id,m.options,m.status migration_status,
+          greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1)) current_generation,
+          sa.cloudflare_account_id source_cloudflare_account_id,sa.r2_access_key_id source_key,sa.r2_secret_access_key source_secret,
+          ta.cloudflare_account_id target_cloudflare_account_id,ta.r2_access_key_id target_key,ta.r2_secret_access_key target_secret
+        from drive_migration_verification_state v join drive_migrations m on m.id=v.migration_id
+        join drive_migration_items i on i.id=v.migration_item_id
+        join drive_accounts sa on sa.id=m.source_account_id join drive_accounts ta on ta.id=m.target_account_id
+        left join drive_bucket_settings_snapshots target_settings on target_settings.account_id=m.target_account_id and target_settings.bucket_name=i.target_bucket
+        where v.migration_id=$1 and v.generation=$2 and m.status in('running','verifying')
+          and (v.status='pending' or (v.status='running' and (v.lease_expires_at is null or v.lease_expires_at<now())))
+          and (v.attempt_count=0 or v.updated_at<=now()-make_interval(mins=>least(30,power(2,least(v.attempt_count,5))::int)))
+          and (m.options->>'executionMode' is distinct from 'migration_workers' or $3::boolean or (
+            i.progress->'migrationInventory'->>'status'='completed' and i.progress->'migrationQueue'->>'status'='completed'
+            and not exists(select 1 from drive_repair_jobs j where j.migration_id=m.id
+              and j.work_key like format('migration:%s:generation:%s:inventory:%%',m.id,$2)
+              and j.payload->'itemIds'->>0=i.id::text and j.status<>'completed')))
+        order by v.updated_at for update of v skip locked limit 1`, [migrationId, generation, directQueueMode])
+      const state = verification.rows[0]
+      if (!state) {
+        await db.query("commit")
+        return json({ task: null, retryAfterMs: 5000 })
+      }
+      const leased = await db.query(`update drive_migration_verification_state set status='running',lease_owner=$2,
+          lease_expires_at=now()+interval '90 seconds',updated_at=now()
+        where migration_item_id=$1 and generation=$3 returning *`, [state.migration_item_id, owner, generation])
+      if (!leased.rowCount) { await db.query("commit"); return json({ task: null, retryAfterMs: 2000 }) }
+      const phase = String(state.phase || "source")
+      let scanId = phase === "source" ? state.source_scan_id : state.destination_scan_id
+      if (phase !== "compare" && !scanId) {
+        const isSource = phase === "source"
+        const created = await db.query(`insert into drive_bucket_scans(id,account_id,bucket_name,kind,migration_id,migration_item_id,status,lease_owner,lease_expires_at,started_at,updated_at)
+          values(gen_random_uuid(),$1,$2,$3,$4,$5,'running',$6,now()+interval '90 seconds',now(),now()) returning id`, [isSource ? state.source_account_id : state.target_account_id, isSource ? state.source_bucket : state.target_bucket, isSource ? "source" : "dest", migrationId, state.migration_item_id, owner])
+        scanId = created.rows[0]?.id
+        const column = isSource ? "source_scan_id" : "destination_scan_id"
+        await db.query(`update drive_migration_verification_state set ${column}=$3,updated_at=now() where migration_item_id=$1 and generation=$2 and lease_owner=$4`, [state.migration_item_id, generation, scanId, owner])
+      }
+      if (phase === "compare") {
+        await db.query("commit")
+        return completeBackendVerification(db, { ...state, ...leased.rows[0], lease_owner: owner, migration_id: migrationId, execution_mode: state.options?.executionMode, direct_queue_mode: directQueueMode, overwrite: state.options?.overwrite !== false })
+      }
+      const scan = await db.query(`select cursor,last_key from drive_bucket_scans where id=$1 and migration_id=$2 and migration_item_id=$3`, [scanId, migrationId, state.migration_item_id])
+      await db.query(`update drive_bucket_scans set lease_owner=$2,lease_expires_at=now()+interval '90 seconds',status='running',updated_at=now() where id=$1`, [scanId, owner])
+      await db.query("commit")
+      return json({ task: {
+        id: scanId, itemId: state.migration_item_id, generation, leaseToken: owner, verificationItemId: state.migration_item_id,
+        phase, sourceBucket: state.source_bucket, targetBucket: state.target_bucket,
+        cursor: phase === "source" ? state.source_cursor : state.destination_cursor,
+        lastKey: scan.rows[0]?.last_key || null, prefix: state.options?.pathPrefix || null,
+        jurisdiction: phase === "source" ? state.source_jurisdiction || "default" : state.target_jurisdiction,
+        sourceAccount: { cloudflareAccountId: state.source_cloudflare_account_id, accessKeyId: state.source_key, secretAccessKey: state.source_secret },
+        targetAccount: { cloudflareAccountId: state.target_cloudflare_account_id, accessKeyId: state.target_key, secretAccessKey: state.target_secret },
+      } })
+    } catch (error) { await db.query("rollback").catch(() => undefined); throw error }
+  }
+  return json({ task: {
+    id: task.scan_id,
+    migrationId: task.migration_id,
+    itemId: task.migration_item_id,
+    generation,
+    leaseToken: owner,
+    phase: "source",
+    sourceBucket: task.bucket_name,
+    targetBucket: task.target_bucket,
+    cursor: task.scan_cursor,
+    lastKey: task.scan_last_key,
+    prefix: task.migration_prefix || task.prefix || null,
+    jurisdiction: task.jurisdiction,
+    sourceAccount: { cloudflareAccountId: task.cloudflare_account_id, accessKeyId: task.r2_access_key_id, secretAccessKey: task.r2_secret_access_key },
+  } })
+}
+
+async function completeBackendVerification(db: Client, task: Row) {
+  await db.query("begin")
+  try {
+    const result = await db.query(`with guard as (
+        select migration_item_id from drive_migration_verification_state
+        where migration_item_id=$1::uuid and generation=$2::int and lease_owner=$3::text for update
+      ), cleared as (
+        delete from drive_bucket_verify_diffs d using guard g where d.migration_item_id=g.migration_item_id returning d.id
+      ), source_diffs as (
+        insert into drive_bucket_verify_diffs(id,migration_item_id,source_scan_id,dest_scan_id,kind,key,source_size,dest_size)
+        select gen_random_uuid(),$1::uuid,$4::uuid,$5::uuid,case when d.key is null then 'missing' else 'size_mismatch' end,s.key,s.size,d.size
+        from drive_bucket_scan_objects s left join drive_bucket_scan_objects d on d.scan_id=$5::uuid and d.key=s.key
+        where s.scan_id=$4::uuid and not s.is_dir_marker and (
+          d.key is null or (d.size<>s.size or
+          (trim(both '"' from coalesce(s.etag,'')) ~ '^[0-9a-fA-F]{32}$' and trim(both '"' from coalesce(d.etag,'')) ~ '^[0-9a-fA-F]{32}$' and trim(both '"' from s.etag)<>trim(both '"' from d.etag)) or
+          ($6='migration_workers' and not $8::boolean and not exists(select 1 from drive_repair_jobs j where j.migration_id=$7::uuid and j.status='completed'
+            and j.payload->>'workerGeneration'=$2::text and j.payload->'itemIds'->>0=$1::text
+            and j.payload->'inventoryObjects'->0->>'key'=s.key
+            and trim(both '"' from coalesce(j.payload->'inventoryObjects'->0->>'etag',''))=trim(both '"' from coalesce(s.etag,''))
+            and j.result->'items'->0->'integrityProofs'->0->>'key'=s.key
+            and j.result->'items'->0->'integrityProofs'->0->>'verified'='true'
+            and j.result->'items'->0->'integrityProofs'->0->>'sha256' ~ '^[0-9a-f]{64}$'
+            and trim(both '"' from coalesce(j.result->'items'->0->'integrityProofs'->0->>'destinationEtag',''))=trim(both '"' from coalesce(d.etag,''))
+          ))
+        )) returning kind
+      ), extra_diffs as (
+        insert into drive_bucket_verify_diffs(id,migration_item_id,source_scan_id,dest_scan_id,kind,key,source_size,dest_size)
+        select gen_random_uuid(),$1::uuid,$4::uuid,$5::uuid,'extra',d.key,null,d.size from drive_bucket_scan_objects d
+        left join drive_bucket_scan_objects s on s.scan_id=$4::uuid and s.key=d.key and not s.is_dir_marker
+        where d.scan_id=$5::uuid and not d.is_dir_marker and s.key is null returning kind
+      ), counts as (
+        select count(*) filter(where kind='missing')::int missing,count(*) filter(where kind='size_mismatch')::int mismatched,
+          count(*) filter(where kind='extra')::int extra from (select kind from source_diffs union all select kind from extra_diffs) x
+      ), state_done as (
+        update drive_migration_verification_state v set status='completed',phase='complete',missing_objects=c.missing,
+          mismatched_objects=c.mismatched,extra_objects=c.extra,attempt_count=0,last_error=null,lease_owner=null,
+          lease_expires_at=null,completed_at=now(),updated_at=now()
+        from counts c where v.migration_item_id=$1::uuid and v.generation=$2::int and v.lease_owner=$3::text
+        returning c.missing,c.mismatched,c.extra,v.source_objects,v.source_bytes,v.destination_objects,v.destination_bytes
+      ), item_done as (
+        update drive_migration_items i set last_progress_at=now(),updated_at=now(),progress=jsonb_set(jsonb_set(coalesce(i.progress,'{}'::jsonb),'{fileVerification}',
+          jsonb_build_object('status','completed','missing',(select missing from state_done),'mismatched',(select mismatched from state_done),'extra',(select extra from state_done),
+            'sourceObjects',(select source_objects from state_done),'sourceBytes',(select source_bytes from state_done),
+            'destinationObjects',(select destination_objects from state_done),'destinationBytes',(select destination_bytes from state_done),
+            'generation',$2::int,'completedAt',now())),
+          '{stage}','"file_verification_completed"'::jsonb,true)
+        from state_done where i.id=$1::uuid returning i.id
+      ) select * from state_done`,
+    [task.migration_item_id, task.generation, task.lease_owner, task.source_scan_id, task.destination_scan_id,
+      task.execution_mode || null, task.migration_id, task.direct_queue_mode === true])
+    if (!result.rowCount) throw new Error("Backend Worker verification lease was lost")
+    await db.query("commit")
+    return json({ task: null, verification: { status: "completed", missing: Number(result.rows[0].missing), mismatched: Number(result.rows[0].mismatched), extra: Number(result.rows[0].extra) }, worked: true })
+  } catch (error) { await db.query("rollback").catch(() => undefined); throw error }
+}
+
+async function persistBackendPage(db: Client, body: Row) {
+  const scanId = String(body.taskId || "")
+  const leaseToken = String(body.leaseToken || "")
+  const migrationId = String(body.migrationId || "")
+  const generation = integer(body.generation, 0, 1, 1000000)
+  const objects = Array.isArray(body.objects) ? body.objects : null
+  if (!/^[0-9a-f-]{36}$/i.test(scanId) || !/^[0-9a-f-]{36}$/i.test(migrationId) || !leaseToken || !objects || objects.length > 1000) return json({ error: "Backend Worker page is invalid" }, 400)
+  if (typeof body.verificationItemId === "string") return persistBackendVerificationPage(db, body, normalizedBackendObjects(objects))
+  const normalized = normalizedBackendObjects(objects)
+  if (normalized.length !== objects.length) return json({ error: "Backend Worker page contains an invalid object key" }, 400)
+  const truncated = body.truncated === true
+  const cursor = truncated && typeof body.cursor === "string" && body.cursor ? body.cursor : null
+  if (truncated && !cursor) return json({ error: "Truncated backend scan page has no continuation cursor" }, 400)
+  const lastKey = typeof body.lastKey === "string" ? body.lastKey : normalized.at(-1)?.key || null
+  await db.query("begin")
+  try {
+    const saved = await db.query(`with lease as (
+        select s.id,s.migration_id,s.migration_item_id from drive_bucket_scans s
+        join drive_migrations m on m.id=s.migration_id
+        where s.id=$1::uuid and s.migration_id=$2::uuid and s.lease_owner=$3
+          and s.lease_expires_at>now() and m.status in('running','verifying')
+          and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$4
+        for update of s
+      ), incoming as (
+        select x.key,x.size,x.is_dir_marker,x.etag,x.last_modified
+        from jsonb_to_recordset($5::jsonb) as x(key text,size bigint,is_dir_marker boolean,etag text,last_modified timestamptz)
+      ), previous as (
+        select o.key,o.size,o.is_dir_marker from drive_bucket_scan_objects o join incoming i on i.key=o.key
+        where o.scan_id=$1::uuid
+      ), delta as (
+        select coalesce(sum((case when i.is_dir_marker then 0 else 1 end)-(case when p.key is not null and not p.is_dir_marker then 1 else 0 end)),0)::bigint object_delta,
+          coalesce(sum((case when i.is_dir_marker then 0 else i.size end)-(case when p.key is not null and not p.is_dir_marker then p.size else 0 end)),0)::bigint byte_delta
+        from incoming i left join previous p on p.key=i.key
+      ), upserted as (
+        insert into drive_bucket_scan_objects(scan_id,key,size,is_dir_marker,etag,last_modified)
+        select $1::uuid,key,size,is_dir_marker,etag,last_modified from incoming where exists(select 1 from lease)
+        on conflict(scan_id,key) do update set size=excluded.size,is_dir_marker=excluded.is_dir_marker,etag=excluded.etag,last_modified=excluded.last_modified
+        returning key
+      ), saved_scan as (
+        update drive_bucket_scans s set cursor=$6,last_key=$7,status=case when $8 then 'pending' else 'completed' end,
+          objects=greatest(0,coalesce(s.objects,0)+d.object_delta),bytes=greatest(0,coalesce(s.bytes,0)+d.byte_delta),
+          error=null,attempt_count=0,lease_owner=null,lease_expires_at=null,
+          completed_at=case when $8 then null else now() end,updated_at=now()
+        from delta d,(select count(*) from upserted) writes,lease l where s.id=l.id returning s.id,s.migration_id,s.migration_item_id,s.objects,s.bytes,s.status
+      ), saved_item as (
+        update drive_migration_items i set source_objects=s.objects,source_bytes=s.bytes,last_progress_at=now(),updated_at=now(),
+          progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{migrationInventory}',
+            coalesce(i.progress->'migrationInventory','{}'::jsonb)||jsonb_build_object('status',case when s.status='completed' then 'completed' else 'scanning' end,
+              'objects',s.objects,'bytes',s.bytes,'lastKey',$7::text,'updatedAt',now(),'completedAt',case when s.status='completed' then now() else null end))
+        from saved_scan s where i.id=s.migration_item_id and i.migration_id=s.migration_id returning i.id
+      ) select s.*,exists(select 1 from saved_item) item_updated from saved_scan s`,
+    [scanId, migrationId, leaseToken, generation, JSON.stringify(normalized), cursor, lastKey, truncated])
+    if (!saved.rowCount) {
+      await db.query("rollback")
+      return json({ error: "Backend scan lease expired or was superseded" }, 409)
+    }
+    await db.query("commit")
+    return json({ ok: true, scanId, status: saved.rows[0].status, objects: Number(saved.rows[0].objects || 0), bytes: Number(saved.rows[0].bytes || 0), continued: truncated })
+  } catch (error) {
+    await db.query("rollback").catch(() => undefined)
+    throw error
+  }
+}
+
+function normalizedBackendObjects(objects: Row[]) {
+  return objects.map((entry: Row) => ({
+    key: typeof entry?.key === "string" ? entry.key : "",
+    size: Math.max(0, Math.trunc(Number(entry?.size) || 0)),
+    is_dir_marker: entry?.isDirectoryMarker === true,
+    etag: typeof entry?.etag === "string" ? entry.etag.slice(0, 512) : null,
+    last_modified: typeof entry?.lastModified === "string" && Number.isFinite(Date.parse(entry.lastModified)) ? new Date(entry.lastModified).toISOString() : null,
+  })).filter((entry) => entry.key.length > 0 && entry.key.length <= 2048)
+}
+
+async function persistBackendVerificationPage(db: Client, body: Row, objects: Row[]) {
+  const scanId = String(body.taskId || "")
+  const itemId = String(body.verificationItemId || "")
+  const leaseToken = String(body.leaseToken || "")
+  const migrationId = String(body.migrationId || "")
+  const generation = integer(body.generation, 0, 1, 1000000)
+  const phase = body.phase === "destination" ? "destination" : body.phase === "source" ? "source" : ""
+  if (!phase || !/^[0-9a-f-]{36}$/i.test(scanId) || !/^[0-9a-f-]{36}$/i.test(itemId) || objects.length !== (Array.isArray(body.objects) ? body.objects.length : -1)) return json({ error: "Backend Worker verification page is invalid" }, 400)
+  const truncated = body.truncated === true
+  const cursor = truncated && typeof body.cursor === "string" ? body.cursor : null
+  if (truncated && !cursor) return json({ error: "Truncated verification page has no continuation cursor" }, 400)
+  const cursorColumn = phase === "source" ? "source_cursor" : "destination_cursor"
+  const objectColumn = phase === "source" ? "source_objects" : "destination_objects"
+  const byteColumn = phase === "source" ? "source_bytes" : "destination_bytes"
+  const nextPhase = truncated ? phase : phase === "source" ? "destination" : "compare"
+  await db.query("begin")
+  try {
+    const result = await db.query(`with lease as (
+        select v.migration_item_id from drive_migration_verification_state v join drive_migrations m on m.id=v.migration_id
+        where v.migration_item_id=$2::uuid and v.migration_id=$3::uuid and v.generation=$4 and v.lease_owner=$5
+          and v.lease_expires_at>now() and v.phase=$6 and m.status in('running','verifying')
+          and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$4 for update of v
+      ), incoming as (
+        select x.key,x.size,x.is_dir_marker,x.etag,x.last_modified from jsonb_to_recordset($7::jsonb) as x(key text,size bigint,is_dir_marker boolean,etag text,last_modified timestamptz)
+      ), previous as (
+        select o.key,o.size,o.is_dir_marker from drive_bucket_scan_objects o join incoming i on i.key=o.key where o.scan_id=$1::uuid
+      ), delta as (
+        select coalesce(sum((case when i.is_dir_marker then 0 else 1 end)-(case when p.key is not null and not p.is_dir_marker then 1 else 0 end)),0)::bigint object_delta,
+          coalesce(sum((case when i.is_dir_marker then 0 else i.size end)-(case when p.key is not null and not p.is_dir_marker then p.size else 0 end)),0)::bigint byte_delta
+        from incoming i left join previous p on p.key=i.key
+      ), upserted as (
+        insert into drive_bucket_scan_objects(scan_id,key,size,is_dir_marker,etag,last_modified)
+        select $1::uuid,key,size,is_dir_marker,etag,last_modified from incoming where exists(select 1 from lease)
+        on conflict(scan_id,key) do update set size=excluded.size,is_dir_marker=excluded.is_dir_marker,etag=excluded.etag,last_modified=excluded.last_modified returning key
+      ), saved_scan as (
+        update drive_bucket_scans s set cursor=$8,last_key=$9,status=case when $10 then 'running' else 'completed' end,
+          objects=greatest(0,coalesce(s.objects,0)+d.object_delta),bytes=greatest(0,coalesce(s.bytes,0)+d.byte_delta),error=null,
+          lease_owner=case when $10 then $5 else null end,lease_expires_at=case when $10 then now()+interval '90 seconds' else null end,
+          completed_at=case when $10 then null else now() end,updated_at=now()
+        from delta d,(select count(*) from upserted) writes,lease l where s.id=$1::uuid and exists(select 1 from lease) returning s.id
+      ), saved_state as (
+        update drive_migration_verification_state v set ${cursorColumn}=$8,
+          ${objectColumn}=greatest(0,coalesce(v.${objectColumn},0)+d.object_delta),${byteColumn}=greatest(0,coalesce(v.${byteColumn},0)+d.byte_delta),
+          phase=$11,status='pending',attempt_count=0,last_error=null,lease_owner=null,lease_expires_at=null,updated_at=now()
+        from delta d,saved_scan s where v.migration_item_id=$2::uuid and v.generation=$4 and v.lease_owner=$5 returning v.migration_item_id,v.phase,v.source_objects,v.source_bytes,v.destination_objects,v.destination_bytes
+      ), saved_item as (
+        update drive_migration_items i set last_progress_at=now(),updated_at=now(),progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{fileVerification}',
+          jsonb_build_object('status','running','phase',$6::text,'sourceObjects',v.source_objects,'sourceBytes',v.source_bytes,
+            'destinationObjects',v.destination_objects,'destinationBytes',v.destination_bytes,'generation',$4::int,'updatedAt',now()))
+        from saved_state v where i.id=v.migration_item_id and i.migration_id=$3::uuid returning i.id
+      ) select exists(select 1 from saved_item) advanced,(select object_delta from delta) object_delta,(select byte_delta from delta) byte_delta`,
+    [scanId, itemId, migrationId, generation, leaseToken, phase, JSON.stringify(objects), cursor, typeof body.lastKey === "string" ? body.lastKey : objects.at(-1)?.key || null, truncated, nextPhase])
+    if (result.rows[0]?.advanced !== true) { await db.query("rollback"); return json({ error: "Backend verification lease expired or was superseded" }, 409) }
+    await db.query("commit")
+    return json({ ok: true, taskId: itemId, phase, continued: truncated, nextPhase, pageObjects: objects.length })
+  } catch (error) { await db.query("rollback").catch(() => undefined); throw error }
 }
 
 async function workerRequest(request: Request, env: Env, path: string) {
@@ -1840,7 +2694,7 @@ async function workerRequest(request: Request, env: Env, path: string) {
       return json({ ok: true, agentId })
     })
   }
-  const match = /^\/workers\/([0-9a-f-]{36})(?:\/(heartbeat|retire|claim-job|bootstrap|jobs\/([0-9a-f-]{36})))?$/i.exec(path)
+  const match = /^\/workers\/([0-9a-f-]{36})(?:\/(heartbeat|retire|claim-job|bootstrap|backend-claim|backend-heartbeat|backend-page|backend-fail|backend-finish|jobs\/([0-9a-f-]{36})))?$/i.exec(path)
   if (!match) return json({ error: "Not found" }, 404)
   return database(env, async (db) => {
     const agent = await workerAuthorized(db, match[1], body.token)
@@ -1852,6 +2706,15 @@ async function workerRequest(request: Request, env: Env, path: string) {
       if (!migration || !["running", "verifying"].includes(String(migration.status))) return json({ error: "Migration is missing or no longer active" }, 409)
       const requestedGeneration = Number(body.generation || 0)
       if (Number.isInteger(requestedGeneration) && requestedGeneration > 0 && requestedGeneration !== Number(migration.generation)) return json({ error: "Worker generation has been superseded" }, 409)
+      if (body.workerType === "backend") {
+        if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || !agent.capabilities.includes("verify") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered as a scan and verification Backend Worker" }, 409)
+        const instanceId = String(body.instanceId || "")
+        const dispatched = await db.query(`select 1 from drive_agent_runs where agent_id=$1 and run_type='github_backend_dispatch'
+          and status in('pending','running') and payload->>'workerInstanceId'=$2 and payload->>'migrationId'=$3
+          and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$4 limit 1`, [agent.id, instanceId, migrationId, Number(migration.generation)])
+        if (!dispatched.rowCount) return json({ error: "Backend Worker dispatch was not found or is no longer active" }, 403)
+        return json({ ok: true, workerType: "backend", migrationId, generation: Number(migration.generation), databaseCredentialsProvided: false }, 200)
+      }
       if (!Array.isArray(agent.capabilities) || !agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered for migration pool work" }, 409)
       const settings = (await db.query(`select value from drive_app_settings where key='migration-workers' limit 1`)).rows[0]?.value || {}
       const queueDatabaseUrl = String(settings.queueDatabaseUrl || "").trim()
@@ -1860,6 +2723,96 @@ async function workerRequest(request: Request, env: Env, path: string) {
       try { parsed = new URL(queueDatabaseUrl) } catch { /* validated below */ }
       if (!parsed || !["postgres:", "postgresql:"].includes(parsed.protocol) || !parsed.hostname || !parsed.username || !parsed.password) return json({ error: "Migration queue database is not configured or is invalid" }, 503)
       return json({ ok: true, migrationId, generation: Number(migration.generation), queueDatabaseUrl, queueDatabaseSsl }, 200)
+    }
+    if (action === "backend-claim") {
+      if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || !agent.capabilities.includes("verify") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered as a scan and verification Backend Worker" }, 409)
+      const migrationId = typeof body.migrationId === "string" ? body.migrationId : ""
+      const generation = integer(body.generation, 0, 1, 1000000)
+      const instanceId = String(body.instanceId || "").trim()
+      if (!/^[0-9a-f-]{36}$/i.test(migrationId) || !/^[0-9a-f-]{36}$/i.test(instanceId)) return json({ error: "Backend Worker migration and instance IDs are invalid" }, 400)
+      const dispatched = await db.query(`select 1 from drive_agent_runs where agent_id=$1 and run_type='github_backend_dispatch'
+        and status in('pending','running') and payload->>'workerInstanceId'=$2 and payload->>'migrationId'=$3
+        and greatest(1,coalesce(nullif(payload->>'workerGeneration','')::int,1))=$4 limit 1`, [agent.id, instanceId, migrationId, generation])
+      if (!dispatched.rowCount) return json({ error: "Backend Worker dispatch was not found or is no longer active" }, 403)
+      const active = await db.query(`select status,greatest(1,coalesce(nullif(options->>'workerGeneration','')::int,1)) generation from drive_migrations where id=$1`, [migrationId])
+      const current = active.rows[0]
+      if (!current || !["running", "verifying"].includes(String(current.status))) return json({ migrationComplete: true, task: null })
+      if (Number(current.generation) !== generation) return json({ generationSuperseded: true, task: null }, 409)
+      const queueConfiguration = await db.query(`select value->>'queueDatabaseUrl' queue_url from drive_app_settings where key='migration-workers' limit 1`)
+      const directQueueMode = Boolean(String(queueConfiguration.rows[0]?.queue_url || "").trim())
+      await db.query(`update drive_agent_runs set status='running',updated_at=now(),summary='Backend Worker is scanning or verifying migration data'
+        where agent_id=$1 and run_type='github_backend_dispatch' and payload->>'workerInstanceId'=$2 and status in('pending','running')`, [agent.id, instanceId])
+      await db.query(`update drive_agents set status='online',last_heartbeat_at=now(),last_seen_host='github-actions-backend-worker',updated_at=now(),last_error=null where id=$1 and status<>'disabled'`, [agent.id])
+      return claimBackendTask(db, agent, migrationId, generation, instanceId, directQueueMode)
+    }
+    if (action === "backend-heartbeat") {
+      if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered for Backend Worker scans" }, 409)
+      if (body.agentId !== agent.id || String(body.leaseToken || "") !== `${agent.id}:${String(body.instanceId || "")}`) return json({ error: "Backend Worker heartbeat does not match its lease" }, 403)
+      const taskId = String(body.taskId || "")
+      const generation = integer(body.generation, 0, 1, 1000000)
+      if (!/^[0-9a-f-]{36}$/i.test(taskId)) return json({ error: "Backend Worker task ID is invalid" }, 400)
+      if (typeof body.verificationItemId === "string") {
+        const renewed = await db.query(`with lease as (
+            update drive_migration_verification_state v set lease_expires_at=now()+interval '90 seconds',updated_at=now()
+            from drive_migrations m where v.migration_item_id=$1::uuid and v.migration_id=$2::uuid and v.generation=$3
+              and v.lease_owner=$4 and v.status='running' and v.lease_expires_at>now() and v.phase=$5
+              and m.id=v.migration_id and m.status in('running','verifying')
+              and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$3 returning v.migration_item_id
+          ), scan as (
+            update drive_bucket_scans s set lease_expires_at=now()+interval '90 seconds',updated_at=now()
+            where s.id=$6::uuid and s.migration_item_id=$1::uuid and s.migration_id=$2::uuid and s.lease_owner=$4
+              and s.status='running' and s.lease_expires_at>now() and exists(select 1 from lease) returning s.id
+          ) select exists(select 1 from lease) and exists(select 1 from scan) renewed`,
+        [body.verificationItemId, body.migrationId, generation, body.leaseToken, body.phase, taskId])
+        if (renewed.rows[0]?.renewed !== true) return json({ error: "Backend verification lease expired or was superseded" }, 409)
+      } else {
+        const renewed = await db.query(`update drive_bucket_scans s set lease_expires_at=now()+interval '90 seconds',updated_at=now()
+          from drive_migrations m where s.id=$1::uuid and s.migration_id=$2::uuid and s.lease_owner=$3 and s.status='running'
+            and s.lease_expires_at>now() and m.id=s.migration_id and m.status in('running','verifying')
+            and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$4 returning s.id`,
+        [taskId, body.migrationId, body.leaseToken, generation])
+        if (!renewed.rowCount) return json({ error: "Backend scan lease expired or was superseded" }, 409)
+      }
+      return json({ ok: true })
+    }
+    if (action === "backend-page") {
+      if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered for Backend Worker scans" }, 409)
+      if (body.agentId !== agent.id || String(body.leaseToken || "") !== `${agent.id}:${String(body.instanceId || "")}`) return json({ error: "Backend Worker page authorization does not match its lease" }, 403)
+      return persistBackendPage(db, body)
+    }
+    if (action === "backend-fail") {
+      if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered for Backend Worker scans" }, 409)
+      if (body.agentId !== agent.id || String(body.leaseToken || "") !== `${agent.id}:${String(body.instanceId || "")}`) return json({ error: "Backend Worker failure report does not match its lease" }, 403)
+      const taskId = String(body.taskId || "")
+      const leaseToken = String(body.leaseToken || "")
+      const message = String(body.error || "Backend Worker scan failed").slice(0, 2000)
+      const status = Number(body.errorStatus || 0)
+      const code = String(body.errorCode || "").toUpperCase()
+      const transient = [408, 425, 429].includes(status) || status >= 500
+        || /^(?:57P01|57P03|53300|08000|08001|08003|08004|08006|08007|40001|40P01|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EPIPE)$/.test(code)
+        || /connection terminated unexpectedly|connection reset|connection closed|server closed the connection unexpectedly|client has encountered a connection error|not queryable|socket hang up|econn(?:reset|refused)|etimedout|eai_again|enotfound|enetunreach|epipe|fetch failed|time(?:out|d out)|temporar(?:y|ily) unavailable|too many (?:requests|connections|clients)|slow down|throttl|\bHTTP (?:408|425|429|500|502|503|504)\b|\b(?:57P01|57P03|53300|08000|08001|08003|08004|08006|08007|40001|40P01)\b/i.test(message)
+      const failed = await db.query(`update drive_bucket_scans s set status=case when $5::boolean then 'pending' else 'failed' end,error=$3,attempt_count=attempt_count+1,lease_owner=null,lease_expires_at=null,updated_at=now()
+        where s.id=$1::uuid and s.lease_owner=$2 and exists(select 1 from drive_migrations m where m.id=s.migration_id and m.status in('running','verifying')
+          and greatest(1,coalesce(nullif(m.options->>'workerGeneration','')::int,1))=$4) returning s.migration_item_id,s.migration_id`,
+        [taskId, leaseToken, message, integer(body.generation, 0, 1, 1000000), transient])
+      if (!failed.rowCount) return json({ error: "Scan lease expired or was superseded" }, 409)
+      if (typeof body.verificationItemId === "string") await db.query(`update drive_migration_verification_state set status=case when $6::boolean then 'pending' else 'failed' end,phase=case when $4 in('source','destination') then $4 else phase end,
+          last_error=$3,attempt_count=attempt_count+1,lease_owner=null,lease_expires_at=null,updated_at=now()
+        where migration_item_id=$1::uuid and generation=$2 and lease_owner=$5`, [body.verificationItemId, integer(body.generation, 0, 1, 1000000), message, body.phase, leaseToken, transient])
+      await db.query(`update drive_migration_items i set progress=jsonb_set(coalesce(i.progress,'{}'::jsonb),'{migrationInventory}',coalesce(i.progress->'migrationInventory','{}'::jsonb)||jsonb_build_object('status',case when $4::boolean then 'scanning' else 'failed' end,'error',$2::text,'updatedAt',now(),'failedAt',case when $4::boolean then null else now() end)),updated_at=now()
+        where i.id=$1 and $3::text is null and exists(select 1 from drive_migrations m where m.id=i.migration_id and m.status in('running','verifying'))`, [failed.rows[0].migration_item_id, message, body.verificationItemId || null, transient])
+      return json({ ok: true })
+    }
+    if (action === "backend-finish") {
+      if (agent.metadata?.workerKind !== "backend" || !Array.isArray(agent.capabilities) || !agent.capabilities.includes("scan") || agent.capabilities.includes("bulk_migrate")) return json({ error: "Worker is not registered as a Backend Worker" }, 409)
+      const instanceId = String(body.instanceId || "")
+      if (body.agentId !== agent.id || !/^[0-9a-f-]{36}$/i.test(instanceId)) return json({ error: "Backend Worker finish report does not match its dispatch" }, 403)
+      const finished = await db.query(`update drive_agent_runs set status=$3,summary=$4,completed_at=now(),updated_at=now()
+        where agent_id=$1 and run_type='github_backend_dispatch' and payload->>'workerInstanceId'=$2 and status in('pending','running') returning id`,
+        [agent.id, instanceId, body.failed === true ? "failed" : "completed", String(body.summary || (body.failed ? "Backend Worker stopped with an error" : "Backend Worker finished its assigned migration scan work")).slice(0, 1000)])
+      if (!finished.rowCount) return json({ ok: true, alreadyFinished: true })
+      await db.query(`update drive_agents set status='offline',updated_at=now() where id=$1 and status<>'disabled' and not exists(select 1 from drive_agent_runs where agent_id=$1 and run_type='github_backend_dispatch' and status in('pending','running'))`, [agent.id])
+      return json({ ok: true })
     }
     const now = new Date().toISOString()
     if (action === "register" || action === "heartbeat") {
@@ -1991,7 +2944,25 @@ async function cycle(env: Env) {
       if (["canceled", "completed", "aborted"].includes(String(migration.status).toLowerCase()) || terminalWorkerMigration) {
         migrationId = migration.id
         const workers = await abortMigrationWorkers(db, migration.id, `Migration is ${migration.status}; stopping remaining GitHub workers`)
-        return complete(db, owner, migration.id, { ok: workers.warnings.length === 0, migrationId: migration.id, workerShutdown: workers })
+        const bucketSettings = String(migration.status).toLowerCase() === "completed"
+          ? await syncNextBucketSettings(db, migration)
+          : { settings: "not_applicable" }
+        if (String(migration.status).toLowerCase() === "completed") {
+          await recordItemStageEvents(db, migration, integer(opts(migration).workerGeneration, 1, 1, 1000000))
+        }
+        const queueCleanupDone = Boolean(opts(migration).queueCleanupCompleteAt) && opts(migration).queueCleanupPending !== true
+        let queueCleanup: Row = { cleaned: true, skipped: queueCleanupDone ? "already_cleaned" : "not_configured" }
+        if (opts(migration).executionMode === "migration_workers" && String(migration.status).toLowerCase() === "completed" && !queueCleanupDone) {
+          try {
+            queueCleanup = await migrationQueueRequest(db, env, migration.id, integer(opts(migration).workerGeneration, 1, 1, 1000000), "cleanup")
+            if (queueCleanup.cleaned === true) await db.query(`update drive_migrations set options=(options-'queueCleanupPending')||jsonb_build_object('queueCleanupCompleteAt',now()),updated_at=now() where id=$1`, [migration.id])
+            else await db.query(`update drive_migrations set options=jsonb_set(coalesce(options,'{}'::jsonb),'{queueCleanupPending}','true'::jsonb,true),updated_at=now() where id=$1`, [migration.id])
+          } catch (error) {
+            queueCleanup = { cleaned: false, error: error instanceof Error ? error.message : String(error) }
+            await db.query(`update drive_migrations set options=jsonb_set(coalesce(options,'{}'::jsonb),'{queueCleanupPending}','true'::jsonb,true),updated_at=now() where id=$1`, [migration.id])
+          }
+        }
+        return complete(db, owner, migration.id, { ok: workers.warnings.length === 0 && queueCleanup.cleaned !== false, migrationId: migration.id, workerShutdown: workers, queueCleanup, bucketSettings })
       }
       if (migration.status === "failed" || migration.status === "verification_failed") {
         const reopened = await db.query(`update drive_migrations set status='running',sync_status='running',sync_message='Resuming durable migration state',completed_at=null,last_synced_at=now(),updated_at=now() where id=$1 and status in('failed','verification_failed') returning *`, [migration.id])
@@ -2034,6 +3005,7 @@ async function cycle(env: Env) {
         const jobs = await createSuperSlurperJobs(db, migration)
         const slurper = await refreshSuperSlurperProgress(db, migration)
         await finalizeVerifiedBuckets(db, migration, 1)
+        const bucketSettings = await syncNextBucketSettings(db, migration)
         const verificationQueue = await db.query(`select
           count(*) filter(where status in('pending','running'))::int pending,
           count(*)::int total from drive_migration_verification_state where migration_id=$1 and generation=1`, [migration.id])
@@ -2048,7 +3020,7 @@ async function cycle(env: Env) {
         }
         await renew(db, owner)
         await db.query(`update drive_migrations set last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id])
-        return complete(db, owner, migration.id, { ok: true, migrationId, executionMode: "super_slurper", inventory, jobs, ...slurper, ...verification, fileScanner })
+        return complete(db, owner, migration.id, { ok: true, migrationId, executionMode: "super_slurper", inventory, jobs, ...slurper, ...verification, bucketSettings, fileScanner })
       }
       const shards = await ensureShards(db, migration)
       if (shards.noItems) {
@@ -2079,24 +3051,30 @@ async function cycle(env: Env) {
       }
       const queueConfiguration = await db.query(`select value->>'queueDatabaseUrl' queue_url from drive_app_settings where key='migration-workers' limit 1`)
       const directQueueMode = Boolean(String(queueConfiguration.rows[0]?.queue_url || "").trim())
-      let queueSeed = { configured: false, complete: false, inserted: 0, synced: 0 }
-      let queueMirror = { configured: false, complete: false, inserted: 0, synced: 0 }
+      let queueSeed = { configured: false, complete: false, inserted: 0 }
+      let queueMirror: Row = { configured: false, complete: false, synced: 0 }
       if (directQueueMode) {
         if (!shards.inventoryPending && !shards.queuePending && !shards.terminalFailure) {
-          queueSeed = await migrationQueueRequest(db, env, "seed", migration.id, shards.generation)
-          // Keep the main database quiet while a large scanner inventory is
-          // being copied in seed batches. No worker is dispatched until the
-          // whole generation is present, so mirror once seeding is complete.
-          if (queueSeed.complete) queueMirror = await migrationQueueRequest(db, env, "sync", migration.id, shards.generation)
+          queueSeed = await seedMigrationQueue(db, migration.id, shards.generation)
+          // Neon is authoritative for file queue state. Project its aggregate
+          // directly into the control DB; a Vercel status-mirror request can
+          // otherwise hold this orchestrator cycle before worker dispatch.
+          if (queueSeed.complete) {
+            await refreshMigrationSnapshot(db, migration.id)
+            queueMirror = { configured: true, complete: true, synced: 0, source: "neon" }
+          }
         }
       }
-      await ensureBucketVerification(db, migration, shards.generation)
-      await refreshWorkerItemProgress(db, migration, shards.generation)
+      await ensureBucketVerification(db, migration, shards.generation, directQueueMode)
+      if (!directQueueMode) await refreshWorkerItemProgress(db, migration, shards.generation)
       await finalizeVerifiedBuckets(db, migration, shards.generation)
       // Settings follow each bucket's successful verification instead of
       // waiting for the entire migration to finish.
       const bucketSettings = await syncNextBucketSettings(db, migration)
-      const recovered = shards.inventoryPending || shards.queuePending ? 0 : await recoverJobs(db, migration.id, shards.generation, shards.shardCount)
+      const recovered = shards.inventoryPending || shards.queuePending || directQueueMode ? 0 : await recoverJobs(db, migration.id, shards.generation, shards.shardCount)
+      const queueRecovery = directQueueMode && !shards.inventoryPending && !shards.queuePending && !shards.terminalFailure
+        ? await recoverQueueFailedJobs(db, migration.id, shards.generation)
+        : { configured: directQueueMode, retried: 0, activeWorkerInstances: [] as string[] }
       await renew(db, owner)
       const finalized = shards.terminalFailure || shards.inventoryPending || shards.queuePending
         ? { complete: false, terminalFailure: Boolean(shards.terminalFailure), jobs: {} }
@@ -2104,11 +3082,23 @@ async function cycle(env: Env) {
       const verification = finalized.complete ? await finishOrRepair(db, migration, shards.generation) : { verification: "waiting_for_shards" }
       await renew(db, owner)
       const pendingVerification = await db.query(`select 1 from drive_migration_verification_state where migration_id=$1 and generation=$2 and status in('pending','running') limit 1`, [migration.id, shards.generation])
-      const fileScanner = shards.inventoryPending || (pendingVerification.rowCount || 0) > 0 || (finalized.complete && verification.verification === "pending") ? await wakeFileScanner(db) : "not_needed"
+      const fileScanner = opts(migration).executionMode !== "migration_workers"
+        && (shards.inventoryPending || (pendingVerification.rowCount || 0) > 0 || (finalized.complete && verification.verification === "pending"))
+        ? await wakeFileScanner(db)
+        : "not_used_for_worker_pool"
       const current = (await db.query(`select * from drive_migrations where id=$1`, [migration.id])).rows[0]
       if (["completed", "failed", "verification_failed", "canceled", "aborted"].includes(String(current?.status || "").toLowerCase())) {
         await abortMigrationWorkers(db, migration.id, `Migration is ${current.status}; stopping remaining GitHub workers`)
-        if (directQueueMode) queueMirror = await migrationQueueRequest(db, env, "sync", migration.id, shards.generation)
+        if (directQueueMode && String(current.status).toLowerCase() === "completed") {
+          try {
+            queueMirror = await migrationQueueRequest(db, env, migration.id, shards.generation, "cleanup")
+            if (queueMirror.cleaned === true) await db.query(`update drive_migrations set options=(options-'queueCleanupPending')||jsonb_build_object('queueCleanupCompleteAt',now()),updated_at=now() where id=$1`, [migration.id])
+            else await db.query(`update drive_migrations set options=jsonb_set(coalesce(options,'{}'::jsonb),'{queueCleanupPending}','true'::jsonb,true),updated_at=now() where id=$1`, [migration.id])
+          } catch (error) {
+            queueMirror = { configured: true, complete: false, synced: 0, error: error instanceof Error ? error.message : String(error) }
+            await db.query(`update drive_migrations set options=jsonb_set(coalesce(options,'{}'::jsonb),'{queueCleanupPending}','true'::jsonb,true),updated_at=now() where id=$1`, [migration.id])
+          }
+        }
       }
       // Keep scanning and copying as separate phases. The worker pool starts
       // only after every source inventory is complete and every scanned object
@@ -2116,11 +3106,25 @@ async function cycle(env: Env) {
       // partially scanned repair from looking like an active worker run.
       const inventoryReady = !shards.inventoryPending && !shards.queuePending && (!directQueueMode || queueSeed.complete)
       const hasRunnableFiles = shards.shardCount > 0 || shards.created > 0
-      const dispatched = current?.status === "running" && inventoryReady && hasRunnableFiles ? await dispatchWorkers(db, env, current) : 0
+      const activeQueueWorkerInstances = Array.isArray(queueRecovery.activeWorkerInstances) ? queueRecovery.activeWorkerInstances as string[] : []
+      const dispatched = current?.status === "running" && inventoryReady && hasRunnableFiles
+        ? await dispatchWorkers(db, env, current, activeQueueWorkerInstances)
+        : 0
+      if (inventoryReady && hasRunnableFiles && current && ["running", "verifying"].includes(String(current.status))) {
+        const verifying = finalized.complete
+        await db.query(`update drive_migrations set sync_status=$2,sync_message=$3,last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [
+          migration.id,
+          verifying ? "verifying" : "running",
+          verifying ? "Migration workers finished; verifying migrated objects" : "Migration workers are transferring files",
+        ])
+      }
+      const backendDispatch = current && ["running", "verifying"].includes(String(current.status))
+        ? await dispatchBackendWorkers(db, env, current, directQueueMode)
+        : { dispatched: 0, reason: "migration_not_active" }
+      const backendDispatched = Number(backendDispatch.dispatched || 0)
       await recordItemStageEvents(db, migration, shards.generation)
-      if (shards.inventoryPending || shards.queuePending || (directQueueMode && !queueSeed.complete)) await env.GITHUB_DISPATCH_QUEUE.send({ control: "cycle" })
       await db.query(`update drive_migrations set last_synced_at=now(),updated_at=now() where id=$1 and status in('running','verifying')`, [migration.id])
-      return complete(db, owner, migration.id, { ok: true, migrationId, ...shards, migrationQueue: directQueueMode ? { seed: queueSeed, mirror: queueMirror } : null, recovered, finalized, ...verification, bucketSettings, fileScanner, dispatched })
+      return complete(db, owner, migration.id, { ok: true, migrationId, ...shards, migrationQueue: directQueueMode ? { seed: queueSeed, mirror: queueMirror, recovery: queueRecovery } : null, recovered, finalized, ...verification, bucketSettings, fileScanner, dispatched, backendDispatched, backendDispatch })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       await db.query(`update drive_migration_orchestrator_state set status='error',lease_owner=null,lease_expires_at=null,last_completed_at=now(),last_error=$1,last_migration_id=$2,last_result=$3::jsonb,updated_at=now() where id=true and lease_owner=$4`, [message, migrationId, JSON.stringify({ ok: false, error: message }), owner]).catch(() => undefined)
@@ -2142,19 +3146,17 @@ export default {
     if (url.pathname === "/status" && request.method === "GET") return json(await database(env, async (db) => { const row = await db.query(`select * from drive_migration_orchestrator_state where id=true`); return { ok: true, service: "migration-orchestrator", build: BUILD, state: row.rows[0] || null } }))
     const liveMatch = /^\/migrations\/([0-9a-f-]{36})\/live$/i.exec(url.pathname)
     if (liveMatch && request.method === "GET") return json(await database(env, async (db) => { await ensureSchema(db); return { ok: true, ...(await migrationLiveState(db, liveMatch[1])) } }))
-    if (url.pathname === "/wake" && request.method === "POST") {
-      await env.GITHUB_DISPATCH_QUEUE.send({ control: "cycle" }, { contentType: "json" })
-      return json({ ok: true, queued: true }, 202)
-    }
+    if (url.pathname === "/wake" && request.method === "POST") { try { return json(await cycle(env)) } catch (error) { return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 503) } }
     if (url.pathname === "/run" && request.method === "POST") { try { return json(await cycle(env)) } catch (error) { return json({ ok: false, error: error instanceof Error ? error.message : String(error) }, 503) } }
     return json({ error: "Not found" }, 404)
   },
   async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext) {
-    // Free-plan cron invocations have a 10 ms CPU budget. Opening PostgreSQL
-    // and reconciling a growing fleet here can terminate the invocation after
-    // acquiring its lease, starving new workflows indefinitely. Keep the timer
-    // lightweight; the durable queue consumer owns the full scheduling cycle.
-    ctx.waitUntil(env.GITHUB_DISPATCH_QUEUE.send({ control: "cycle" }, { contentType: "json" }))
+    // Postgres is the durable scheduler. Avoid queue self-messages: a scan
+    // cycle used to enqueue another cycle immediately, exhausting the free
+    // daily write quota and preventing all later worker dispatches.
+    ctx.waitUntil(cycle(env).catch((error) => {
+      console.error("Scheduled Migration Orchestrator cycle failed", error instanceof Error ? error.message : String(error))
+    }))
   },
   async queue(batch: MessageBatch<DispatchMessage>, env: Env) {
     for (const message of batch.messages) {

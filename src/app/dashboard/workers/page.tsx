@@ -5,6 +5,7 @@ import { Activity, Bot, Clock3, Copy, Eye, EyeOff, Github, HardDrive, Plus, Refr
 import { toast } from "sonner"
 import { useRouter, useSearchParams } from "next/navigation"
 import { GitHubWorkerSetup } from "@/components/dashboard/github-worker-setup"
+import { GitHubBackendWorkerSetupCard } from "@/components/dashboard/github-backend-worker-setup-card"
 import { CloudflareWorkerHosting } from "@/components/dashboard/cloudflare-worker-hosting"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Badge } from "@/components/ui/badge"
@@ -243,16 +244,16 @@ function MigrationWorkerSecretControl() {
     setBusy(true); setMessage("")
     try {
       const response = await fetch("/api/settings/migration-workers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sharedSecret: secret }) })
-      const payload = await response.json().catch(() => ({})) as { error?: string; syncedRepositories?: number }
+      const payload = await response.json().catch(() => ({})) as { error?: string; dispatchPayloadEnabled?: boolean }
       if (!response.ok) throw new Error(payload.error || "Unable to save migration Worker secret")
-      setSecret(""); setVisible(false); await load(); setMessage(`Secret synced to ${payload.syncedRepositories ?? 0} GitHub ${payload.syncedRepositories === 1 ? "repository" : "repositories"}.`)
+      setSecret(""); setVisible(false); await load(); setMessage("Saved. The current URL and secret will be included with each worker dispatch.")
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error)) }
     finally { setBusy(false) }
   }
 
-  const syncLabel = !loaded ? "Loading..." : !configured ? "Secret required" : secretSyncStatus === "ready" ? "Synced" : secretSyncStatus === "syncing" ? "Syncing GitHub secrets" : secretSyncStatus === "failed" ? "GitHub sync failed" : "GitHub sync required"
+  const syncLabel = !loaded ? "Loading..." : !configured ? "Secret required" : secretSyncStatus === "ready" ? "Ready for dispatch" : secretSyncStatus === "syncing" ? "Preparing dispatch" : secretSyncStatus === "failed" ? "Dispatch config failed" : "Dispatch config required"
   const syncVariant = secretSyncStatus === "failed" || !configured ? "destructive" : secretSyncStatus === "ready" ? "outline" : "secondary"
-  return <div className="rounded-xl border bg-card p-4 shadow-sm"><div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between"><div><div className="font-medium">Migration Worker access</div><p className="text-xs text-muted-foreground">One shared secret authenticates migration workers; each worker keeps its own identity.</p></div><Badge variant={syncVariant}>{syncLabel}</Badge></div><div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center"><div className="relative flex-1"><Input aria-label="Migration Worker shared secret" type={visible ? "text" : "password"} value={secret} disabled={!loaded || busy} onChange={(event) => setSecret(event.target.value)} placeholder={configured ? "Saved securely — enter a replacement" : "At least 24 characters"} className="pr-10" />{configured ? <Button type="button" variant="ghost" size="icon" className="absolute top-1/2 right-1 -translate-y-1/2" aria-label={visible ? "Hide migration Worker secret" : "Show migration Worker secret"} onClick={() => setVisible((current) => !current)} disabled={busy}>{visible ? <EyeOff /> : <Eye />}</Button> : null}</div><Button onClick={() => void save()} disabled={!loaded || busy || !secret.trim()}>{busy ? "Syncing..." : "Save and sync"}</Button></div><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground"><span>Last saved: {updatedAt ? new Date(updatedAt).toLocaleString() : "Never"}</span>{message ? <span>{message}</span> : null}</div></div>
+  return <div className="rounded-xl border bg-card p-4 shadow-sm"><div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between"><div><div className="font-medium">Migration Worker access</div><p className="text-xs text-muted-foreground">The shared secret authenticates workers and is passed with each dispatch. Each worker keeps its own identity.</p></div><Badge variant={syncVariant}>{syncLabel}</Badge></div><div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center"><div className="relative flex-1"><Input aria-label="Migration Worker shared secret" type={visible ? "text" : "password"} value={secret} disabled={!loaded || busy} onChange={(event) => setSecret(event.target.value)} placeholder={configured ? "Saved securely — enter a replacement" : "At least 24 characters"} className="pr-10" />{configured ? <Button type="button" variant="ghost" size="icon" className="absolute top-1/2 right-1 -translate-y-1/2" aria-label={visible ? "Hide migration Worker secret" : "Show migration Worker secret"} onClick={() => setVisible((current) => !current)} disabled={busy}>{visible ? <EyeOff /> : <Eye />}</Button> : null}</div><Button onClick={() => void save()} disabled={!loaded || busy || !secret.trim()}>{busy ? "Saving..." : "Save secret"}</Button></div><div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground"><span>Last saved: {updatedAt ? new Date(updatedAt).toLocaleString() : "Never"}</span>{message ? <span>{message}</span> : null}</div></div>
 }
 
 function jobStatusBadge(status: RepairJobRow["status"]) {
@@ -1194,7 +1195,7 @@ export default function WorkersPage() {
             const summary = worker.latestRun?.summary || worker.lastError || worker.notes || "No notes yet"
             const linkedWorkerJobs = getWorkerLinkedJobs(worker)
             const activeLinkedWorkerJobs = linkedWorkerJobs.filter((job) => !["completed", "failed", "canceled"].includes(job.status))
-            const activeWorkflowRuns = worker.runs.filter((run) => run.runType === "github_dispatch" && (run.status === "pending" || run.status === "running"))
+            const activeWorkflowRuns = worker.runs.filter((run) => ["github_dispatch", "github_backend_dispatch"].includes(run.runType) && (run.status === "pending" || run.status === "running"))
 
             return (
               <div key={worker.id} className="rounded-xl border bg-card p-4 shadow-sm">
@@ -1347,6 +1348,7 @@ export default function WorkersPage() {
       </Card>
 
       <MigrationWorkerSecretControl />
+      <GitHubBackendWorkerSetupCard connected={githubConnected} onConnect={startGitHubConnect} onCreated={() => void loadAgents()} />
       <CloudflareWorkerHosting />
 
       <AlertDialog open={!!confirmDeleteWorker} onOpenChange={(open: boolean) => !open && setConfirmDeleteWorker(null)}>
